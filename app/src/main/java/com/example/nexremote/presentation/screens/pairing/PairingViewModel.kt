@@ -7,6 +7,7 @@ import androidx.navigation.toRoute
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.domain.driver.TvDriverRegistry
 import com.example.nexremote.domain.driver.TvPairingDriver
+import com.example.nexremote.domain.model.ConnectionState
 import com.example.nexremote.domain.model.DeviceBrand
 import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.PairingState
@@ -95,6 +96,23 @@ class PairingViewModel @Inject constructor(
     autoConnectLaunched = false
     pairingCompleted = false
     viewModelScope.launch {
+      if (targetDevice.protocol == ProtocolType.ADB_NETWORK) {
+        // ADB needs no pairing code: save as ready and connect directly.
+        _pairingState.value = PairingState.Authenticating(targetDevice)
+        val readyDevice = targetDevice.copy(isPaired = true)
+        deviceRepository.saveOrUpdateDevice(readyDevice)
+        val result = connectToDeviceUseCase(readyDevice)
+        _pairingState.value =
+          if (result is ConnectionState.Connected) {
+            PairingState.Connected(readyDevice)
+          } else {
+            PairingState.Failed(
+              readyDevice,
+              (result as? ConnectionState.Error)?.message ?: "Could not connect over ADB.",
+            )
+          }
+        return@launch
+      }
       val driver = pairingDriver
       if (driver == null) {
         _pairingState.value =
