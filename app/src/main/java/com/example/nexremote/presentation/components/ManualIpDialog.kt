@@ -346,7 +346,7 @@ fun ManualIpDialog(
                 },
                 modifier = Modifier.fillMaxWidth().testTag("manual_ip_connect_verified_button"),
               ) {
-                Text("Save & Pair")
+                Text(if (ok.resolvedProtocol == ProtocolType.ADB_NETWORK) "Save & Connect" else "Save & Pair")
               }
             }
           }
@@ -450,6 +450,8 @@ fun ManualIpDialog(
                   ManualTargetMode.AUTO_DETECT ->
                     "Auto-detecting Android TV Remote v2 (6467/6466) & Samsung Tizen..."
                   ManualTargetMode.SAMSUNG_TV -> "Verifying Samsung Tizen Smart TV (/api/v2/)..."
+                  ManualTargetMode.ADB_WIFI ->
+                    "Connecting over ADB (5555)... If the TV shows \"Allow USB debugging?\", press Allow (tick Always allow)."
                   else -> "Verifying Android TV Remote Protocol v2 (6467/6466)..."
                 },
               style = MaterialTheme.typography.bodySmall,
