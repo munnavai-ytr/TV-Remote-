@@ -23,6 +23,8 @@ import com.example.nexremote.domain.usecase.ManageSavedDevicesUseCase
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
 import com.example.nexremote.core.diagnostics.DiagnosticRequest
 import com.example.nexremote.core.diagnostics.LatestDiagnosticStore
+import com.example.nexremote.drivers.AdbNetworkRemoteDriver
+import com.example.nexremote.drivers.AdbVerifyResult
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
 import com.example.nexremote.drivers.samsung.SamsungProbeOutcome
@@ -132,6 +134,44 @@ class HomeViewModel @Inject constructor(
     }
   }
 
+  /** Real ADB check: TCP 5555 + ADB handshake + test command (no fake "verified"). */
+  private suspend fun verifyAdbManual(host: String, name: String?): ManualVerificationOutcome {
+    val displayName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($host)"
+    val adbDriver =
+      driverRegistry.driverForProtocol(ProtocolType.ADB_NETWORK) as? AdbNetworkRemoteDriver
+    val result: AdbVerifyResult =
+      adbDriver?.verify(host, 5555)
+        ?: AdbVerifyResult.Failed("ADB driver is not available.", "AdbNetworkRemoteDriver missing")
+    return when (result) {
+      is AdbVerifyResult.Success ->
+        ManualVerificationOutcome(
+          isCompatible = true,
+          resolvedHost = host,
+          resolvedName = displayName,
+          resolvedPort = 5555,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network (5555)",
+          plainExplanation = "ADB connection works. The box answered on port 5555.",
+        )
+      is AdbVerifyResult.Failed ->
+        ManualVerificationOutcome(
+          isCompatible = false,
+          resolvedHost = host,
+          resolvedName = displayName,
+          resolvedPort = 5555,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network (5555)",
+          plainExplanation = result.userMessage,
+          suggestedFix = result.technical,
+          errorMessage = result.userMessage,
+        )
+    }
+  }
+
   suspend fun verifySmartManual(
     host: String,
     name: String?,
@@ -141,17 +181,7 @@ class HomeViewModel @Inject constructor(
     val cleanHost = host.trim()
     val isAdbWifi = mode == ManualTargetMode.ADB_WIFI || portOverride == 5555
     if (isAdbWifi) {
-      return ManualVerificationOutcome(
-        isCompatible = true,
-        resolvedHost = cleanHost,
-        resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
-        resolvedPort = 5555,
-        resolvedBrand = DeviceBrand.ANDROID_BOX,
-        resolvedType = DeviceType.ANDROID_TV_BOX,
-        resolvedProtocol = ProtocolType.ADB_NETWORK,
-        detectedProtocolSummary = "ADB-over-network (5555)",
-        plainExplanation = "ADB Wi-Fi protocol selected on port 5555.",
-      )
+      return verifyAdbManual(cleanHost, name)
     }
 
     val bundle =
@@ -254,11 +284,14 @@ class HomeViewModel @Inject constructor(
           port = port,
           protocol = protocol,
           lastConnectedEpochMs = null,
-          isPaired = false,
+          isPaired = protocol == ProtocolType.ADB_NETWORK,
           capabilities = driverRegistry.driverForProtocol(protocol).supportedCapabilities,
         )
       manageSavedDevicesUseCase.saveDevice(device)
       localFeedback.value = "Verified & saved $name ($host:$port)" to false
+      if (protocol == ProtocolType.ADB_NETWORK) {
+        connectToDeviceUseCase(device)
+      }
     }
   }
 
