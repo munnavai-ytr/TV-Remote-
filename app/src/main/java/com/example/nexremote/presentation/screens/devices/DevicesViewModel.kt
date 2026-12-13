@@ -1,0 +1,327 @@
+package com.example.nexremote.presentation.screens.devices
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
+import com.example.nexremote.core.diagnostics.DiagnosticRequest
+import com.example.nexremote.core.diagnostics.LatestDiagnosticStore
+import com.example.nexremote.core.hardware.CecHardwareReport
+import com.example.nexremote.core.hardware.IrHardwareReport
+import com.example.nexremote.core.network.LanConnectivityState
+import com.example.nexremote.core.network.NetworkMonitor
+import com.example.nexremote.domain.driver.TvDriverRegistry
+import com.example.nexremote.domain.model.CapabilityStatus
+import com.example.nexremote.domain.model.ConnectionState
+import com.example.nexremote.domain.model.DeviceBrand
+import com.example.nexremote.domain.model.DeviceType
+import com.example.nexremote.domain.model.ProtocolType
+import com.example.nexremote.domain.model.RemoteKey
+import com.example.nexremote.domain.model.TvDevice
+import com.example.nexremote.domain.model.WaltonCompositeGroup
+import com.example.nexremote.domain.repository.RemoteSessionRepository
+import com.example.nexremote.domain.usecase.ConnectToDeviceUseCase
+import com.example.nexremote.domain.usecase.ManageSavedDevicesUseCase
+import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
+import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
+import com.example.nexremote.drivers.samsung.SamsungProbeOutcome
+import com.example.nexremote.drivers.samsung.SamsungTizenDeviceProbe
+import com.example.nexremote.drivers.walton.DeviceGroupManager
+import com.example.nexremote.drivers.walton.IrAvailabilityState
+import com.example.nexremote.drivers.walton.IrCommandProfile
+import com.example.nexremote.drivers.walton.IrPulseEncoder
+import com.example.nexremote.presentation.components.ManualTargetMode
+import com.example.nexremote.presentation.components.ManualVerificationOutcome
+import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.UUID
+import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class DevicesUiState(
+  val lanState: LanConnectivityState =
+    LanConnectivityState(false, false, false, "Checking LAN"),
+  val devices: List<TvDevice> = emptyList(),
+  val waltonGroups: List<WaltonCompositeGroup> = emptyList(),
+  val activeConnection: ConnectionState = ConnectionState.Disconnected,
+  val cecReport: CecHardwareReport? = null,
+  val irReport: IrHardwareReport? = null,
+  val irAvailability: IrAvailabilityState? = null,
+  val activeIrProfile: IrCommandProfile? = null,
+)
+
+@HiltViewModel
+class DevicesViewModel @Inject constructor(
+  networkMonitor: NetworkMonitor,
+  private val manageSavedDevicesUseCase: ManageSavedDevicesUseCase,
+  private val connectToDeviceUseCase: ConnectToDeviceUseCase,
+  private val sessionRepository: RemoteSessionRepository,
+  private val driverRegistry: TvDriverRegistry,
+  private val deviceGroupManager: DeviceGroupManager,
+  private val protocolProbe: AndroidTvProtocolProbe,
+  private val samsungProbe: SamsungTizenDeviceProbe,
+  private val diagnosticProvider: ConnectionDiagnosticProvider,
+  private val diagnosticStore: LatestDiagnosticStore,
+) : ViewModel() {
+  private val hardwareReports = deviceGroupManager.inspectSecondaryCapabilities()
+  private val irAvailabilityFlow = MutableStateFlow<IrAvailabilityState?>(null)
+
+  init {
+    refreshIrAvailability()
+  }
+
+  private val baseFlow =
+    combine(
+      networkMonitor.state,
+      manageSavedDevicesUseCase.observeDevices(),
+      deviceGroupManager.observeGroups(),
+      sessionRepository.activeConnection,
+    ) { lan, devices, groups, conn ->
+      DevicesUiState(
+        lanState = lan,
+        devices = devices,
+        waltonGroups = groups,
+        activeConnection = conn,
+        cecReport = hardwareReports.first,
+        irReport = hardwareReports.second,
+      )
+    }
+
+  val uiState: StateFlow<DevicesUiState> =
+    combine(baseFlow, deviceGroupManager.observeActiveIrProfile(), irAvailabilityFlow) {
+        base,
+        activeIr,
+        irAvail ->
+        base.copy(
+          irAvailability = irAvail,
+          activeIrProfile = activeIr,
+        )
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue =
+          DevicesUiState(
+            cecReport = hardwareReports.first,
+            irReport = hardwareReports.second,
+          ),
+      )
+
+  fun refreshIrAvailability() {
+    viewModelScope.launch {
+      irAvailabilityFlow.value = deviceGroupManager.inspectIrAvailability()
+    }
+  }
+
+  fun capabilityMatrixFor(device: TvDevice): List<CapabilityStatus> =
+    driverRegistry.driverFor(device).capabilityMatrix()
+
+  fun reconnect(device: TvDevice) {
+    viewModelScope.launch { connectToDeviceUseCase(device) }
+  }
+
+  fun disconnect() {
+    viewModelScope.launch { sessionRepository.disconnect() }
+  }
+
+  fun renameDevice(deviceId: String, newName: String) {
+    viewModelScope.launch { manageSavedDevicesUseCase.renameDevice(deviceId, newName) }
+  }
+
+  fun forgetDevice(deviceId: String) {
+    viewModelScope.launch {
+      if (sessionRepository.activeDevice.value?.id == deviceId) {
+        sessionRepository.disconnect()
+      }
+      manageSavedDevicesUseCase.forgetDevice(deviceId)
+    }
+  }
+
+  suspend fun verifySmartManual(
+    host: String,
+    name: String?,
+    mode: ManualTargetMode,
+    portOverride: Int?,
+  ): ManualVerificationOutcome {
+    val cleanHost = host.trim()
+    val isAdbWifi = mode == ManualTargetMode.ADB_WIFI || portOverride == 5555
+    if (isAdbWifi) {
+      return ManualVerificationOutcome(
+        isCompatible = true,
+        resolvedHost = cleanHost,
+        resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+        resolvedPort = 5555,
+        resolvedBrand = DeviceBrand.ANDROID_BOX,
+        resolvedType = DeviceType.ANDROID_TV_BOX,
+        resolvedProtocol = ProtocolType.ADB_NETWORK,
+        detectedProtocolSummary = "ADB-over-network (5555)",
+        plainExplanation = "ADB Wi-Fi protocol selected on port 5555.",
+      )
+    }
+
+    val bundle =
+      diagnosticProvider.runDiagnostics(
+        DiagnosticRequest(
+          targetHost = cleanHost,
+          targetName = name,
+          preferredDeviceType = mode.mappedType,
+          controlPortOverride = portOverride,
+          discoveryMethodsUsed = setOf("Manual IP"),
+        )
+      )
+    diagnosticStore.recordReport(bundle.report, bundle.compatibilityMatrix)
+    val detectedProto = bundle.report.deviceInfo.protocolDetected
+    val isSamsung = detectedProto.contains("Samsung", ignoreCase = true)
+    val resolvedType =
+      mode.mappedType ?: if (isSamsung) DeviceType.SAMSUNG_SMART_TV else DeviceType.ANDROID_TV
+    val resolvedBrand =
+      when (resolvedType) {
+        DeviceType.ANDROID_TV -> DeviceBrand.ANDROID_TV
+        DeviceType.GOOGLE_TV -> DeviceBrand.GOOGLE_TV
+        DeviceType.ANDROID_TV_BOX -> DeviceBrand.ANDROID_BOX
+        DeviceType.SAMSUNG_SMART_TV -> DeviceBrand.SAMSUNG
+        DeviceType.WALTON_TV_WITH_BOX -> DeviceBrand.WALTON
+      }
+    val resolvedProtocol =
+      if (isSamsung) ProtocolType.SAMSUNG_TIZEN_WS
+      else driverRegistry.defaultProtocolFor(resolvedType)
+    val resolvedPort = portOverride ?: if (isSamsung) 8002 else 6466
+    val resolvedName =
+      name?.takeIf { it.isNotBlank() } ?: "${resolvedType.shortLabel} ($cleanHost)"
+    return ManualVerificationOutcome(
+      isCompatible = bundle.report.isCompatible,
+      resolvedHost = cleanHost,
+      resolvedName = resolvedName,
+      resolvedPort = resolvedPort,
+      resolvedBrand = resolvedBrand,
+      resolvedType = resolvedType,
+      resolvedProtocol = resolvedProtocol,
+      detectedProtocolSummary = detectedProto,
+      plainExplanation = bundle.report.plainSummary,
+      suggestedFix = bundle.report.suggestedActions.firstOrNull(),
+      errorMessage = if (bundle.report.isCompatible) null else bundle.report.plainSummary,
+    )
+  }
+
+  suspend fun verifyManualEndpoint(host: String, port: Int, type: DeviceType): String? {
+    if (port == 5555) return null
+    if (type == DeviceType.SAMSUNG_SMART_TV) {
+      return when (val outcome = samsungProbe.probeHost(host, port)) {
+        is SamsungProbeOutcome.Compatible -> null
+        is SamsungProbeOutcome.TvInStandby ->
+          "${outcome.info.name.ifBlank { "Samsung TV" }} is in standby. Power on the TV first."
+        is SamsungProbeOutcome.UnsupportedModel -> outcome.reason
+        is SamsungProbeOutcome.InvalidAddress -> outcome.reason
+        is SamsungProbeOutcome.ConnectionTimeout -> outcome.error.userMessage
+        is SamsungProbeOutcome.DeviceUnreachable -> outcome.error.userMessage
+      }
+    }
+    return when (val outcome = protocolProbe.probeHost(host, port)) {
+      is AndroidTvProbeOutcome.Compatible -> null
+      is AndroidTvProbeOutcome.InvalidAddress -> outcome.reason
+      is AndroidTvProbeOutcome.UnsupportedDevice -> outcome.error.userMessage
+      is AndroidTvProbeOutcome.RemoteServiceNotAvailable -> outcome.error.userMessage
+      is AndroidTvProbeOutcome.ConnectionTimeout -> outcome.error.userMessage
+      is AndroidTvProbeOutcome.DeviceUnreachable -> outcome.error.userMessage
+    }
+  }
+
+  fun addManualDevice(
+    name: String,
+    host: String,
+    port: Int,
+    brand: DeviceBrand,
+    type: DeviceType,
+  ) {
+    viewModelScope.launch {
+      val protocol = if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+      val device =
+        TvDevice(
+          id = "dev_${UUID.randomUUID()}",
+          name = name,
+          brand = brand,
+          deviceType = type,
+          ipAddress = host,
+          port = port,
+          protocol = protocol,
+          lastConnectedEpochMs = null,
+          isPaired = false,
+          capabilities = driverRegistry.driverForProtocol(protocol).supportedCapabilities,
+        )
+      manageSavedDevicesUseCase.saveDevice(device)
+    }
+  }
+
+  fun saveWaltonCompositeGroup(
+    groupName: String,
+    primaryBoxDeviceId: String,
+    secondaryTvName: String,
+    secondaryTvModel: String,
+    preferIr: Boolean,
+  ) {
+    viewModelScope.launch {
+      deviceGroupManager.createOrUpdateWaltonGroup(
+        groupName = groupName,
+        primaryBoxDeviceId = primaryBoxDeviceId,
+        secondaryTvName = secondaryTvName,
+        secondaryTvModel = secondaryTvModel,
+        preferIrIfAvailable = preferIr,
+      )
+    }
+  }
+
+  fun saveVerifiedNecIrProfile(
+    displayName: String,
+    modelHint: String,
+    addressHex: String,
+    powerCmdHex: String,
+    inputCmdHex: String?,
+  ): String? {
+    val address = addressHex.trim().removePrefix("0x").removePrefix("0X").toIntOrNull(16)
+      ?: return "Enter a valid hexadecimal NEC address (e.g. 04 or 20DF)."
+    val powerCmd = powerCmdHex.trim().removePrefix("0x").removePrefix("0X").toIntOrNull(16)
+      ?: return "Enter a valid hexadecimal Power command (e.g. 08)."
+
+    val patterns = mutableMapOf<String, List<Int>>()
+    val extended = address > 0xFF
+    patterns[RemoteKey.POWER.name] = IrPulseEncoder.encodeNecCommand(address, powerCmd, extended)
+
+    if (!inputCmdHex.isNullOrBlank()) {
+      val inputCmd = inputCmdHex.trim().removePrefix("0x").removePrefix("0X").toIntOrNull(16)
+        ?: return "Invalid hexadecimal Input/Source command."
+      patterns[RemoteKey.INPUT_SOURCE.name] =
+        IrPulseEncoder.encodeNecCommand(address, inputCmd, extended)
+    }
+
+    val profile =
+      IrCommandProfile(
+        id = "ir_custom_${UUID.randomUUID()}",
+        displayName = displayName.trim().ifBlank { "Verified Walton NEC Profile" },
+        brand = "Walton",
+        modelHint = modelHint.trim().ifBlank { "User-Verified IR Profile" },
+        carrierFrequencyHz = IrPulseEncoder.NEC_CARRIER_HZ,
+        isVerifiedForWalton = true,
+        patternsMicros = patterns,
+      )
+
+    viewModelScope.launch {
+      deviceGroupManager.saveVerifiedIrProfile(profile)
+      refreshIrAvailability()
+    }
+    return null
+  }
+
+  fun clearVerifiedIrProfile() {
+    viewModelScope.launch {
+      deviceGroupManager.clearVerifiedIrProfile()
+      refreshIrAvailability()
+    }
+  }
+
+  fun deleteWaltonGroup(groupId: String) {
+    viewModelScope.launch { deviceGroupManager.removeGroup(groupId) }
+  }
+}

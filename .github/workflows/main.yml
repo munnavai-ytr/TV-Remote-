@@ -1,0 +1,124 @@
+name: NEXREMOTE Android APK Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexremote-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Detect Project Directory
+        shell: bash
+        run: |
+          if [ -f "gradlew" ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "TV-Remote--main/gradlew" ]; then
+            echo "PROJECT_DIR=TV-Remote--main" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: Gradle wrapper not found"
+            exit 1
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          set -e
+          set +o pipefail
+          yes | sdkmanager --licenses
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -o pipefail
+          if [ "$LICENSE_STATUS" -ne 0 ]; then
+            echo "ERROR: Android SDK license acceptance failed"
+            exit "$LICENSE_STATUS"
+          fi
+
+      - name: Install Android SDK Packages
+        shell: bash
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "build-tools;36.0.0"
+          sdkmanager --install "platforms;android-36.1" \
+            || sdkmanager --install "platforms;android-36"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Gradle Wrapper
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: chmod +x ./gradlew
+
+      - name: Create Debug Keystore
+        shell: bash
+        run: |
+          if [ ! -f "${PROJECT_DIR}/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "${PROJECT_DIR}/debug.keystore" \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Verify Gradle
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew --version
+
+      - name: Run Unit Tests
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            --no-daemon \
+            --stacktrace
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.run_number }}
+          path: ${{ env.PROJECT_DIR }}/app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXREMOTE-APK-${{ github.run_number }}
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

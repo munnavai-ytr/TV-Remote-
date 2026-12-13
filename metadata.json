@@ -1,0 +1,6 @@
+{
+  "name": "NexRemote",
+  "description": "Universal Smart TV Remote Control for Android TV, Google TV, Android TV Boxes, Samsung Smart TVs, and Walton TV + Box setups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
