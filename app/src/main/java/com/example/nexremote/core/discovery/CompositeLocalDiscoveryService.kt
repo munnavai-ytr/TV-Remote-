@@ -8,6 +8,7 @@ import com.example.nexremote.domain.model.DiscoveredDevice
 import com.example.nexremote.domain.model.DiscoveryScanFilter
 import com.example.nexremote.domain.model.DiscoveryScanStage
 import com.example.nexremote.domain.model.EndpointCheckStatus
+import com.example.nexremote.domain.model.EndpointProbeRecord
 import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
@@ -42,7 +43,7 @@ class CompositeLocalDiscoveryService @Inject constructor(
   private val androidTvProbe: AndroidTvProtocolProbe,
   private val samsungProbe: SamsungTizenDeviceProbe,
 ) : LocalDiscoveryService {
-  override val serviceName: String = "mDNS + SSDP + Smart Probe"
+  override val serviceName: String = "mDNS + SSDP + Full Subnet Smart Probe"
 
   private val _liveProgress = MutableStateFlow(LiveScanProgress())
   val liveProgress: StateFlow<LiveScanProgress> = _liveProgress.asStateFlow()
@@ -52,17 +53,18 @@ class CompositeLocalDiscoveryService @Inject constructor(
       DiscoveryScanOptions(
         timeoutMs = timeoutMs,
         filter = DiscoveryScanFilter.AUTO_SMART,
-        includeSubnetFallback = false,
+        includeSubnetFallback = true,
       )
     )
 
   fun discoverWithOptions(options: DiscoveryScanOptions): Flow<List<DiscoveredDevice>> = channelFlow {
     val startedAt = System.currentTimeMillis()
     val merged = ConcurrentHashMap<String, DiscoveredDevice>()
-    val completedStages = mutableSetOf(
-      DiscoveryScanStage.CHECKING_NETWORK,
-      DiscoveryScanStage.CHECKING_PERMISSIONS,
-    )
+    val completedStages =
+      mutableSetOf(
+        DiscoveryScanStage.CHECKING_NETWORK,
+        DiscoveryScanStage.CHECKING_PERMISSIONS,
+      )
 
     fun updateStage(stage: DiscoveryScanStage, protocols: List<String>) {
       _liveProgress.value =
@@ -78,21 +80,32 @@ class CompositeLocalDiscoveryService @Inject constructor(
       buildList {
         add("mDNS (_androidtvremote2._tcp, _googlecast._tcp)")
         add("SSDP / UPnP XML")
-        if (options.includeSubnetFallback) add("Bounded Local Subnet Probe")
+        if (options.includeSubnetFallback) add("Full /24 Subnet Scan")
       }
+
+    fun mergeCandidate(candidate: DiscoveredDevice) {
+      merged.compute(candidate.hostAddress) { _, existing ->
+        deviceIdentifier.mergeSignals(existing, candidate)
+      }
+    }
+
+    fun currentFilteredSnapshot(): List<DiscoveredDevice> =
+      merged.values
+        .filter { matchesFilter(it, options.filter) }
+        .sortedBy { it.name }
 
     updateStage(DiscoveryScanStage.SEARCHING_ANDROID_TV_MDNS, activeProtocolNames)
 
+    val nsdBudget = options.timeoutMs.coerceAtMost(5_500L)
+    val ssdpBudget = options.timeoutMs.coerceAtMost(4_500L)
+    val subnetBudget = options.timeoutMs.coerceIn(5_000L, 7_500L)
+
+    // Always run mDNS + SSDP + full /24 subnet scan together concurrently when enabled
     val nsdJob = launch {
       runCatching {
-        nsdService.discover(options.timeoutMs).collect { items ->
-          items.forEach { candidate ->
-            if (matchesFilter(candidate, options.filter)) {
-              merged[candidate.hostAddress] =
-                deviceIdentifier.mergeSignals(merged[candidate.hostAddress], candidate)
-            }
-          }
-          send(merged.values.sortedBy { it.name })
+        nsdService.discover(nsdBudget).collect { items ->
+          items.forEach { mergeCandidate(it) }
+          send(currentFilteredSnapshot())
         }
       }.onFailure { err ->
         NexRemoteLogger.w("Discovery", "NSD stream warning: ${err.localizedMessage}")
@@ -103,14 +116,9 @@ class CompositeLocalDiscoveryService @Inject constructor(
 
     val ssdpJob = launch {
       runCatching {
-        ssdpService.discover(options.timeoutMs).collect { items ->
-          items.forEach { candidate ->
-            if (matchesFilter(candidate, options.filter)) {
-              merged[candidate.hostAddress] =
-                deviceIdentifier.mergeSignals(merged[candidate.hostAddress], candidate)
-            }
-          }
-          send(merged.values.sortedBy { it.name })
+        ssdpService.discover(ssdpBudget).collect { items ->
+          items.forEach { mergeCandidate(it) }
+          send(currentFilteredSnapshot())
         }
       }.onFailure { err ->
         NexRemoteLogger.w("Discovery", "SSDP stream warning: ${err.localizedMessage}")
@@ -118,32 +126,33 @@ class CompositeLocalDiscoveryService @Inject constructor(
       completedStages.add(DiscoveryScanStage.SEARCHING_SSDP_UPNP)
     }
 
+    val subnetJob =
+      if (options.includeSubnetFallback) {
+        launch {
+          runCatching {
+            subnetFallbackProvider.discover(timeoutMs = subnetBudget).collect { fallbackItems ->
+              fallbackItems.forEach { mergeCandidate(it) }
+              send(currentFilteredSnapshot())
+            }
+          }.onFailure { err ->
+            NexRemoteLogger.w("Discovery", "Subnet scan warning: ${err.localizedMessage}")
+          }
+          completedStages.add(DiscoveryScanStage.RUNNING_SUBNET_AND_PROTOCOL_PROBES)
+        }
+      } else {
+        null
+      }
+
     nsdJob.join()
     ssdpJob.join()
-
-    if (options.includeSubnetFallback || (merged.isEmpty() && options.filter != DiscoveryScanFilter.AUTO_SMART)) {
-      if (options.includeSubnetFallback) {
-        updateStage(DiscoveryScanStage.RUNNING_SUBNET_AND_PROTOCOL_PROBES, activeProtocolNames)
-        runCatching {
-          subnetFallbackProvider.discover(timeoutMs = 3_800L).collect { fallbackItems ->
-            fallbackItems.forEach { candidate ->
-              if (matchesFilter(candidate, options.filter)) {
-                merged[candidate.hostAddress] =
-                  deviceIdentifier.mergeSignals(merged[candidate.hostAddress], candidate)
-              }
-            }
-            send(merged.values.sortedBy { it.name })
-          }
-        }
-      }
-    }
+    subnetJob?.join()
     completedStages.add(DiscoveryScanStage.RUNNING_SUBNET_AND_PROTOCOL_PROBES)
 
     updateStage(DiscoveryScanStage.IDENTIFYING_DEVICES, activeProtocolNames)
     completedStages.add(DiscoveryScanStage.IDENTIFYING_DEVICES)
 
     updateStage(DiscoveryScanStage.TESTING_CONNECTION_METHODS, activeProtocolNames)
-    // Verify real endpoints for discovered devices without blocking excessively
+    // Verify real endpoints & apply smart protocol fallback (Remote v2 TLS -> ADB 5555 -> Samsung -> keep open hosts)
     coroutineScope {
       merged.values.toList().map { device ->
         async {
@@ -164,120 +173,274 @@ class CompositeLocalDiscoveryService @Inject constructor(
         startedAtMs = startedAt,
       )
 
-    send(merged.values.sortedBy { it.name })
+    send(currentFilteredSnapshot())
   }
 
-  private suspend fun verifyDiscoveredCompatibility(device: DiscoveredDevice): DiscoveredDevice {
-    return when (device.inferredBrand) {
-      DeviceBrand.SAMSUNG -> {
-        when (val sam = samsungProbe.probeHost(device.hostAddress, device.port.takeIf { it > 0 } ?: 8002)) {
-          is SamsungProbeOutcome.Compatible ->
-            device.copy(
-              name = sam.info.name.ifBlank { device.name },
-              model = sam.info.modelName ?: device.model,
-              osLabel = sam.info.os ?: "Tizen",
-              port = sam.port,
-              protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
-              compatibilityStatus = CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED,
-              detectedProtocols = (device.detectedProtocols + "Samsung Tizen WebSocket (${sam.port})").distinct(),
-              readinessSummary = "Samsung Tizen Remote ready; TV screen approval required on first pair.",
-              connectionMethodsSummary = listOf("Samsung Tizen WSS (:${sam.port})", "REST Info (/api/v2/)"),
-            )
-          is SamsungProbeOutcome.TvInStandby ->
-            device.copy(
-              name = sam.info.name.ifBlank { device.name },
-              model = sam.info.modelName ?: device.model,
-              compatibilityStatus = CompatibilityStatus.PARTIALLY_COMPATIBLE,
-              readinessSummary = "Samsung TV appears in standby. Power it on before pairing.",
-              connectionMethodsSummary = listOf("Samsung Tizen (/api/v2/ standby)"),
-            )
-          is SamsungProbeOutcome.UnsupportedModel ->
-            device.copy(
-              compatibilityStatus = CompatibilityStatus.UNSUPPORTED,
-              readinessSummary = sam.reason,
-            )
-          else -> device
-        }
+  internal suspend fun verifyDiscoveredCompatibility(device: DiscoveredDevice): DiscoveredDevice {
+    val hasPriorNonSamsungHints =
+      device.testedEndpoints.any {
+        it.port in setOf(6466, 6467, 5555) && isPortAliveStatus(it.status)
       }
-      else -> {
-        val diag = androidTvProbe.diagnoseEndpoints(
-          rawHost = device.hostAddress,
-          controlPortOverride = null,
-          pairingPortOverride = null,
-          scanAlternateServices = true,
-        )
-        val allProbes = (listOf(diag.pairingProbe, diag.controlProbe) + diag.alternateProbes)
-          .filter { it.status != EndpointCheckStatus.TIMED_OUT && it.status != EndpointCheckStatus.CONNECTION_REFUSED }
-        val recordedProbes =
-          (listOf(diag.pairingProbe, diag.controlProbe) + diag.alternateProbes).distinctBy { it.port }
 
-        when (val outcome = diag.outcome) {
-          is AndroidTvProbeOutcome.Compatible -> {
-            val status =
-              if (outcome.pairingEndpointTlsVerified) CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED
-              else CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2
-            device.copy(
-              port = outcome.controlPort,
-              protocolHint =
-                if (device.inferredDeviceType == DeviceType.ANDROID_TV_BOX) ProtocolType.ANDROID_BOX_BRIDGE
-                else ProtocolType.ANDROID_TV_REMOTE_V2,
-              compatibilityStatus = status,
-              detectedProtocols = (device.detectedProtocols + "Android TV Remote v2 (6467/6466)").distinct(),
-              testedEndpoints = recordedProbes,
-              readinessSummary = "Android TV Remote v2 verified (pairing 6467, control 6466). Ready to pair.",
-              connectionMethodsSummary =
-                buildList {
-                  if (outcome.pairingEndpointTlsVerified) add("TLS Pairing (:${outcome.pairingPort})")
-                  if (outcome.controlEndpointReachable) add("TLS Control (:${outcome.controlPort})")
-                },
-            )
-          }
-          is AndroidTvProbeOutcome.UnsupportedDevice -> {
-            val isCastOnly = outcome.detectedAlternateServices.any { it.contains("Cast") }
-            val hasAdb = outcome.detectedAlternateServices.any { it.contains("ADB") }
-            val unknownOnly =
-              device.compatibilityStatus == CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN &&
-                outcome.detectedAlternateServices.isEmpty()
-            device.copy(
-              compatibilityStatus =
-                if (unknownOnly) CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN
-                else CompatibilityStatus.UNSUPPORTED,
-              testedEndpoints = recordedProbes,
-              detectedProtocols = (device.detectedProtocols + outcome.detectedAlternateServices).distinct(),
-              readinessSummary =
-                when {
-                  isCastOnly && hasAdb ->
-                    "Responds on Cast & ADB TCP, but Android TV Remote v2 (6467/6466) is not running."
-                  isCastOnly ->
-                    "Cast service detected without Android TV Remote v2 (6467/6466)."
-                  else -> outcome.error.userMessage
-                },
-              connectionMethodsSummary = allProbes.map { it.label },
-            )
-          }
-          is AndroidTvProbeOutcome.RemoteServiceNotAvailable ->
-            device.copy(
-              compatibilityStatus = CompatibilityStatus.UNSUPPORTED,
-              testedEndpoints = recordedProbes,
-              readinessSummary = outcome.error.userMessage,
-            )
-          is AndroidTvProbeOutcome.ConnectionTimeout,
-          is AndroidTvProbeOutcome.DeviceUnreachable ->
-            device.copy(
-              compatibilityStatus =
-                if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2) {
-                  CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION
-                } else {
-                  device.compatibilityStatus
-                },
-              testedEndpoints = recordedProbes,
-              readinessSummary = "Detected via broadcast; endpoint probe timed out or refused.",
-            )
-          is AndroidTvProbeOutcome.InvalidAddress -> device
+    // If explicitly Samsung-identified with no Android/ADB ports observed, try Samsung first
+    if (device.inferredBrand == DeviceBrand.SAMSUNG && !hasPriorNonSamsungHints) {
+      when (val sam = samsungProbe.probeHost(device.hostAddress, device.port.takeIf { it == 8001 || it == 8002 } ?: 8002)) {
+        is SamsungProbeOutcome.Compatible -> {
+          val portLabels = buildClearLabels(device.testedEndpoints + EndpointProbeRecord(sam.port, "Samsung", EndpointCheckStatus.OPEN_HTTP_VERIFIED, detail = "Samsung"))
+          return device.copy(
+            name = sam.info.name.ifBlank { device.name },
+            model = sam.info.modelName ?: device.model,
+            osLabel = sam.info.os ?: "Tizen",
+            port = sam.port,
+            protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
+            compatibilityStatus = CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED,
+            detectedProtocols = (listOf("Samsung") + portLabels).distinct(),
+            readinessSummary = "Samsung Tizen Remote ready; TV screen approval required on first pair.",
+            connectionMethodsSummary = listOf("Samsung Tizen WSS (:${sam.port})", "REST Info (/api/v2/)"),
+          )
+        }
+        is SamsungProbeOutcome.TvInStandby ->
+          return device.copy(
+            name = sam.info.name.ifBlank { device.name },
+            model = sam.info.modelName ?: device.model,
+            protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
+            port = 8002,
+            compatibilityStatus = CompatibilityStatus.PARTIALLY_COMPATIBLE,
+            detectedProtocols = (listOf("Samsung") + device.detectedProtocols).distinct(),
+            readinessSummary = "Samsung TV appears in standby. Power it on before pairing.",
+            connectionMethodsSummary = listOf("Samsung Tizen (/api/v2/ standby)"),
+          )
+        else -> {
+          // Never stop at first failure — fall through to full probe (Remote v2 / ADB 5555 / Samsung)
         }
       }
     }
+
+    val diag =
+      androidTvProbe.diagnoseEndpoints(
+        rawHost = device.hostAddress,
+        controlPortOverride = null,
+        pairingPortOverride = null,
+        scanAlternateServices = true,
+      )
+
+    val mergedProbes = mergeEndpointRecords(device.testedEndpoints, listOf(diag.pairingProbe, diag.controlProbe) + diag.alternateProbes)
+    val openProbes = mergedProbes.filter { isPortOpenStatus(it.status) }
+    val allAliveProbes = mergedProbes.filter { isPortAliveStatus(it.status) }
+    val openPortSet = allAliveProbes.map { it.port }.toSet()
+    val adbOpen = mergedProbes.any { it.port == 5555 && isPortOpenStatus(it.status) }
+    val samsungOpen = mergedProbes.any { (it.port == 8001 || it.port == 8002) && isPortOpenStatus(it.status) }
+    val clearLabels = SubnetFallbackDiscoveryProvider.clearProtocolLabels(openPortSet)
+
+    // Order (a): Android TV Remote v2, only if the TLS handshake really works
+    val outcome = diag.outcome
+    if (outcome is AndroidTvProbeOutcome.Compatible) {
+      val status =
+        if (outcome.pairingEndpointTlsVerified) CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED
+        else CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2
+      val protocolHint =
+        if (device.inferredDeviceType == DeviceType.ANDROID_TV_BOX) ProtocolType.ANDROID_BOX_BRIDGE
+        else ProtocolType.ANDROID_TV_REMOTE_V2
+      return device.copy(
+        port = outcome.controlPort,
+        protocolHint = protocolHint,
+        compatibilityStatus = status,
+        detectedProtocols = (listOf("Android TV Remote") + clearLabels).distinct(),
+        testedEndpoints = mergedProbes,
+        readinessSummary = "Android TV Remote v2 verified (pairing ${outcome.pairingPort}, control ${outcome.controlPort}). Ready to pair.",
+        connectionMethodsSummary =
+          buildList {
+            if (outcome.pairingEndpointTlsVerified) add("TLS Pairing (:${outcome.pairingPort})")
+            if (outcome.controlEndpointReachable) add("TLS Control (:${outcome.controlPort})")
+            if (adbOpen) add("ADB (:5555)")
+          },
+      )
+    }
+
+    // Order (b): ADB_NETWORK on port 5555 when Remote v2 is not verified (closed OR TLS failed)
+    if (adbOpen) {
+      val tlsFailedOnAtv =
+        diag.pairingProbe.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED ||
+          diag.controlProbe.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED
+      val resolvedBrand =
+        if (device.inferredBrand == DeviceBrand.GENERIC) DeviceBrand.ANDROID_BOX
+        else device.inferredBrand
+      return device.copy(
+        port = 5555,
+        inferredBrand = resolvedBrand,
+        inferredDeviceType = DeviceType.ANDROID_TV_BOX,
+        protocolHint = ProtocolType.ADB_NETWORK,
+        compatibilityStatus = CompatibilityStatus.COMPATIBLE_ADB_WIFI,
+        detectedProtocols = (listOf("ADB") + clearLabels).distinct(),
+        testedEndpoints = mergedProbes,
+        readinessSummary =
+          if (tlsFailedOnAtv) {
+            "Android TV Remote v2 TLS failed; fell back to ADB-over-network (port 5555). Tap Connect for 1-tap control."
+          } else {
+            "ADB-over-network (port 5555) is open. Tap Connect for 1-tap control without PIN pairing."
+          },
+        connectionMethodsSummary =
+          (listOf("ADB-over-network (:5555)") + openProbes.filter { it.port != 5555 }.map { it.label }).distinct(),
+      )
+    }
+
+    // Order (c): Samsung Tizen if 8001/8002 respond
+    if (samsungOpen) {
+      val samPort = if (8002 in openPortSet) 8002 else 8001
+      when (val sam = samsungProbe.probeHost(device.hostAddress, samPort)) {
+        is SamsungProbeOutcome.Compatible -> {
+          return device.copy(
+            name = sam.info.name.ifBlank { device.name },
+            model = sam.info.modelName ?: device.model,
+            osLabel = sam.info.os ?: "Tizen",
+            inferredBrand = DeviceBrand.SAMSUNG,
+            inferredDeviceType = DeviceType.SAMSUNG_SMART_TV,
+            port = sam.port,
+            protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
+            compatibilityStatus = CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED,
+            detectedProtocols = (listOf("Samsung") + clearLabels).distinct(),
+            testedEndpoints = mergedProbes,
+            readinessSummary = "Samsung Tizen Remote ready; TV screen approval required on first pair.",
+            connectionMethodsSummary = listOf("Samsung Tizen WSS (:${sam.port})", "REST Info (/api/v2/)"),
+          )
+        }
+        is SamsungProbeOutcome.TvInStandby -> {
+          return device.copy(
+            name = sam.info.name.ifBlank { device.name },
+            model = sam.info.modelName ?: device.model,
+            inferredBrand = DeviceBrand.SAMSUNG,
+            inferredDeviceType = DeviceType.SAMSUNG_SMART_TV,
+            port = 8002,
+            protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
+            compatibilityStatus = CompatibilityStatus.PARTIALLY_COMPATIBLE,
+            detectedProtocols = (listOf("Samsung") + clearLabels).distinct(),
+            testedEndpoints = mergedProbes,
+            readinessSummary = "Samsung TV appears in standby. Power it on before pairing.",
+            connectionMethodsSummary = listOf("Samsung Tizen (/api/v2/ standby)"),
+          )
+        }
+        is SamsungProbeOutcome.UnsupportedModel -> {
+          return device.copy(
+            inferredBrand = DeviceBrand.SAMSUNG,
+            inferredDeviceType = DeviceType.SAMSUNG_SMART_TV,
+            port = samPort,
+            protocolHint = ProtocolType.SAMSUNG_TIZEN_WS,
+            compatibilityStatus = CompatibilityStatus.UNSUPPORTED,
+            detectedProtocols = (listOf("Samsung") + clearLabels).distinct(),
+            testedEndpoints = mergedProbes,
+            readinessSummary = sam.reason,
+            connectionMethodsSummary = openProbes.map { it.label },
+          )
+        }
+        else -> Unit
+      }
+    }
+
+    // Fallback: Keep ANY host that has open ports visible in the list, even if verification failed!
+    val finalProtocols = clearLabels.ifEmpty { device.detectedProtocols }.distinct()
+    return when (outcome) {
+      is AndroidTvProbeOutcome.UnsupportedDevice -> {
+        val isCastOnly = openPortSet.any { it == 8008 || it == 8009 }
+        val tlsFailed =
+          diag.pairingProbe.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED ||
+            diag.controlProbe.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED
+        device.copy(
+          compatibilityStatus =
+            if (device.compatibilityStatus == CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN && openProbes.isNotEmpty() && !tlsFailed) {
+              CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN
+            } else {
+              CompatibilityStatus.UNSUPPORTED
+            },
+          protocolHint =
+            if (device.protocolHint == ProtocolType.ANDROID_BOX_BRIDGE && !adbOpen) ProtocolType.UNCONFIGURED
+            else device.protocolHint,
+          testedEndpoints = mergedProbes,
+          detectedProtocols = finalProtocols,
+          readinessSummary =
+            when {
+              tlsFailed ->
+                "Open port responded, but Android TV Remote v2 TLS handshake failed and ADB (5555) is closed."
+              isCastOnly ->
+                "Cast service (${finalProtocols.joinToString()}) detected without Android TV Remote v2 or ADB (5555)."
+              else -> outcome.error.userMessage
+            },
+          connectionMethodsSummary = openProbes.map { it.label },
+        )
+      }
+      is AndroidTvProbeOutcome.RemoteServiceNotAvailable ->
+        device.copy(
+          compatibilityStatus =
+            if (openProbes.isNotEmpty()) CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN
+            else CompatibilityStatus.UNSUPPORTED,
+          protocolHint =
+            if (device.protocolHint == ProtocolType.ANDROID_BOX_BRIDGE && !adbOpen) ProtocolType.UNCONFIGURED
+            else device.protocolHint,
+          testedEndpoints = mergedProbes,
+          detectedProtocols = finalProtocols,
+          readinessSummary = outcome.error.userMessage,
+          connectionMethodsSummary = openProbes.map { it.label },
+        )
+      is AndroidTvProbeOutcome.ConnectionTimeout,
+      is AndroidTvProbeOutcome.DeviceUnreachable ->
+        device.copy(
+          compatibilityStatus =
+            if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2) {
+              CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION
+            } else {
+              device.compatibilityStatus
+            },
+          testedEndpoints = mergedProbes,
+          detectedProtocols = finalProtocols,
+          readinessSummary =
+            if (openProbes.isNotEmpty()) {
+              "Detected on LAN (${finalProtocols.joinToString()}); remote protocol could not be verified."
+            } else {
+              "Detected via broadcast; endpoint probe timed out or refused."
+            },
+          connectionMethodsSummary = openProbes.map { it.label },
+        )
+      is AndroidTvProbeOutcome.InvalidAddress -> device
+    }
   }
+
+  private fun mergeEndpointRecords(
+    prior: List<EndpointProbeRecord>,
+    latest: List<EndpointProbeRecord>,
+  ): List<EndpointProbeRecord> {
+    val byPort = linkedMapOf<Int, EndpointProbeRecord>()
+    (prior + latest).forEach { candidate ->
+      val current = byPort[candidate.port]
+      if (current == null || endpointPriority(candidate.status) >= endpointPriority(current.status)) {
+        byPort[candidate.port] = candidate
+      }
+    }
+    return byPort.values.toList()
+  }
+
+  private fun endpointPriority(status: EndpointCheckStatus): Int =
+    when (status) {
+      EndpointCheckStatus.OPEN_TLS_VERIFIED -> 7
+      EndpointCheckStatus.OPEN_HTTP_VERIFIED -> 6
+      EndpointCheckStatus.TLS_HANDSHAKE_FAILED -> 5
+      EndpointCheckStatus.OPEN_TCP_ONLY -> 4
+      EndpointCheckStatus.CONNECTION_REFUSED -> 3
+      EndpointCheckStatus.TIMED_OUT -> 2
+      EndpointCheckStatus.UNREACHABLE -> 1
+      EndpointCheckStatus.NOT_TESTED -> 0
+    }
+
+  private fun isPortOpenStatus(status: EndpointCheckStatus): Boolean =
+    status == EndpointCheckStatus.OPEN_TCP_ONLY ||
+      status == EndpointCheckStatus.OPEN_TLS_VERIFIED ||
+      status == EndpointCheckStatus.OPEN_HTTP_VERIFIED
+
+  private fun isPortAliveStatus(status: EndpointCheckStatus): Boolean =
+    isPortOpenStatus(status) || status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED
+
+  private fun buildClearLabels(probes: List<EndpointProbeRecord>): List<String> =
+    SubnetFallbackDiscoveryProvider.clearProtocolLabels(
+      probes.filter { isPortAliveStatus(it.status) }.map { it.port }
+    )
 
   private fun matchesFilter(device: DiscoveredDevice, filter: DiscoveryScanFilter): Boolean =
     when (filter) {
@@ -289,10 +452,13 @@ class CompositeLocalDiscoveryService @Inject constructor(
           device.inferredBrand == DeviceBrand.GOOGLE_TV
       DiscoveryScanFilter.SAMSUNG_TIZEN ->
         device.inferredBrand == DeviceBrand.SAMSUNG ||
-          device.inferredDeviceType == DeviceType.SAMSUNG_SMART_TV
+          device.inferredDeviceType == DeviceType.SAMSUNG_SMART_TV ||
+          device.testedEndpoints.any { it.port in setOf(8001, 8002) && isPortAliveStatus(it.status) }
       DiscoveryScanFilter.TV_BOX ->
         device.inferredDeviceType == DeviceType.ANDROID_TV_BOX ||
-          device.inferredBrand == DeviceBrand.ANDROID_BOX
+          device.inferredBrand == DeviceBrand.ANDROID_BOX ||
+          device.protocolHint == ProtocolType.ADB_NETWORK ||
+          device.testedEndpoints.any { it.port == 5555 && isPortAliveStatus(it.status) }
       DiscoveryScanFilter.OTHER_SMART_TV ->
         device.inferredBrand == DeviceBrand.GENERIC ||
           device.compatibilityStatus == CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN

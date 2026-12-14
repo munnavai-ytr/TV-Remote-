@@ -46,14 +46,18 @@ class DefaultProtocolDetector @Inject constructor(
     }
 
     val checkSamsungFirst = preferredType == DeviceType.SAMSUNG_SMART_TV
-    val checkAndroidTvFirst =
-      preferredType == DeviceType.ANDROID_TV ||
-        preferredType == DeviceType.GOOGLE_TV ||
-        preferredType == DeviceType.ANDROID_TV_BOX ||
-        preferredType == DeviceType.WALTON_TV_WITH_BOX
+    val samsungPortToTest = controlPortOverride?.takeIf { it == 8001 || it == 8002 } ?: 8002
+
+    val initialSamsungOutcome =
+      if (checkSamsungFirst) samsungProbe.probeHost(cleanHost, samsungPortToTest)
+      else null
+
+    val samsungAlreadyMatched =
+      initialSamsungOutcome is SamsungProbeOutcome.Compatible ||
+        initialSamsungOutcome is SamsungProbeOutcome.TvInStandby
 
     val atvDiag =
-      if (!checkSamsungFirst) {
+      if (!checkSamsungFirst || !samsungAlreadyMatched) {
         androidTvProbe.diagnoseEndpoints(
           rawHost = cleanHost,
           controlPortOverride = controlPortOverride,
@@ -64,18 +68,21 @@ class DefaultProtocolDetector @Inject constructor(
         null
       }
 
-    val samsungPortToTest =
-      controlPortOverride?.takeIf { it == 8001 || it == 8002 } ?: 8002
-    val shouldRunSamsung =
-      checkSamsungFirst ||
-        (!checkAndroidTvFirst && atvDiag?.outcome !is AndroidTvProbeOutcome.Compatible)
+    val atvCompatible = atvDiag?.outcome as? AndroidTvProbeOutcome.Compatible
+    val adb5555Open =
+      atvDiag?.alternateProbes?.any { it.port == 5555 && isPortOpen(it.status) } == true
+
+    // Smart Connect fallback order:
+    // a) Android TV Remote v2 (only if TLS verified)
+    // b) ADB_NETWORK on 5555 (if 5555 is open)
+    // c) Samsung Tizen (if 8001/8002 respond) — never stop at the first failure
+    val shouldRunSamsungFallback =
+      !checkSamsungFirst && atvCompatible == null && !adb5555Open
 
     val samsungOutcome =
-      if (shouldRunSamsung) {
-        samsungProbe.probeHost(cleanHost, samsungPortToTest)
-      } else {
-        null
-      }
+      initialSamsungOutcome
+        ?: if (shouldRunSamsungFallback) samsungProbe.probeHost(cleanHost, samsungPortToTest)
+        else null
 
     val samsungProbes =
       buildList {
@@ -122,12 +129,10 @@ class DefaultProtocolDetector @Inject constructor(
         addAll(samsungProbes)
       }.distinctBy { it.port }
 
-    val atvCompatible = atvDiag?.outcome as? AndroidTvProbeOutcome.Compatible
     val samCompatible = samsungOutcome as? SamsungProbeOutcome.Compatible
     val samStandby = samsungOutcome as? SamsungProbeOutcome.TvInStandby
 
-    val pairingOpen =
-      atvDiag?.pairingProbe?.status == EndpointCheckStatus.OPEN_TLS_VERIFIED
+    val pairingOpen = atvDiag?.pairingProbe?.status == EndpointCheckStatus.OPEN_TLS_VERIFIED
     val controlOpen =
       atvDiag?.controlProbe?.status == EndpointCheckStatus.OPEN_TLS_VERIFIED ||
         atvDiag?.controlProbe?.status == EndpointCheckStatus.OPEN_TCP_ONLY
@@ -156,6 +161,7 @@ class DefaultProtocolDetector @Inject constructor(
 
     val anyReachable =
       atvCompatible != null ||
+        adb5555Open ||
         samCompatible != null ||
         samStandby != null ||
         combinedProbes.any {
@@ -165,7 +171,32 @@ class DefaultProtocolDetector @Inject constructor(
         }
 
     return when {
-      atvCompatible != null && (!checkSamsungFirst || samCompatible == null) -> {
+      // Explicit Samsung request succeeded first
+      checkSamsungFirst && samCompatible != null -> {
+        samsungCompatibleResult(
+          cleanHost = cleanHost,
+          samCompatible = samCompatible,
+          pairingOpen = pairingOpen,
+          controlOpen = controlOpen,
+          sam8001Open = sam8001Open,
+          sam8002Open = sam8002Open,
+          openAlternates = openAlternates,
+          combinedProbes = combinedProbes,
+        )
+      }
+      checkSamsungFirst && samStandby != null -> {
+        samsungStandbyResult(
+          cleanHost = cleanHost,
+          samStandby = samStandby,
+          pairingOpen = pairingOpen,
+          controlOpen = controlOpen,
+          sam8002Open = sam8002Open,
+          openAlternates = openAlternates,
+          combinedProbes = combinedProbes,
+        )
+      }
+      // (a) Android TV Remote v2, only if TLS handshake really works
+      atvCompatible != null -> {
         val recommendedProto =
           if (preferredType == DeviceType.ANDROID_TV_BOX) ProtocolType.ANDROID_BOX_BRIDGE
           else if (preferredType == DeviceType.WALTON_TV_WITH_BOX) ProtocolType.WALTON_COMPOSITE
@@ -193,27 +224,11 @@ class DefaultProtocolDetector @Inject constructor(
             }).",
         )
       }
-      samCompatible != null -> {
-        ProtocolDetectionResult(
-          host = cleanHost,
-          isReachable = true,
-          androidTvV2Ready = false,
-          samsungTizenReady = true,
-          pairingPort6467Reachable = pairingOpen,
-          controlPort6466Reachable = controlOpen,
-          samsungPort8001Open = sam8001Open,
-          samsungPort8002TlsOpen = sam8002Open,
-          samsungStandbyDetected = false,
-          detectedProtocolName = "Samsung Tizen WebSocket",
-          recommendedProtocol = ProtocolType.SAMSUNG_TIZEN_WS,
-          recommendedPort = samCompatible.port,
-          alternateServices = openAlternates,
-          testedEndpoints = combinedProbes,
-          summary =
-            "Verified Samsung Tizen Smart TV (${samCompatible.info.name}) on port ${samCompatible.port}.",
-        )
-      }
-      samStandby != null -> {
+      // (b) Fallback to ADB_NETWORK on port 5555 whenever Remote v2 is not verified (including TLS failure)
+      adb5555Open -> {
+        val tlsFailedOnAtv =
+          atvDiag?.pairingProbe?.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED ||
+            atvDiag?.controlProbe?.status == EndpointCheckStatus.TLS_HANDSHAKE_FAILED
         ProtocolDetectionResult(
           host = cleanHost,
           isReachable = true,
@@ -221,23 +236,51 @@ class DefaultProtocolDetector @Inject constructor(
           samsungTizenReady = false,
           pairingPort6467Reachable = pairingOpen,
           controlPort6466Reachable = controlOpen,
-          samsungPort8001Open = true,
+          samsungPort8001Open = sam8001Open,
           samsungPort8002TlsOpen = sam8002Open,
-          samsungStandbyDetected = true,
-          detectedProtocolName = "Samsung Tizen (Standby)",
-          recommendedProtocol = ProtocolType.SAMSUNG_TIZEN_WS,
-          recommendedPort = 8002,
+          samsungStandbyDetected = false,
+          detectedProtocolName = "ADB-over-network",
+          recommendedProtocol = ProtocolType.ADB_NETWORK,
+          recommendedPort = 5555,
           alternateServices = openAlternates,
           testedEndpoints = combinedProbes,
           summary =
-            "${samStandby.info.name.ifBlank { "Samsung TV" }} responded in standby mode. Power on the TV before pairing or controlling.",
+            if (tlsFailedOnAtv) {
+              "Android TV Remote v2 TLS failed at $cleanHost, but ADB (port 5555) is open. Ready to connect via ADB Wi-Fi."
+            } else {
+              "ADB-over-network (port 5555) is open at $cleanHost (Android TV Remote v2 not available)."
+            },
+        )
+      }
+      // (c) Fallback to Samsung Tizen if 8001/8002 respond
+      samCompatible != null -> {
+        samsungCompatibleResult(
+          cleanHost = cleanHost,
+          samCompatible = samCompatible,
+          pairingOpen = pairingOpen,
+          controlOpen = controlOpen,
+          sam8001Open = sam8001Open,
+          sam8002Open = sam8002Open,
+          openAlternates = openAlternates,
+          combinedProbes = combinedProbes,
+        )
+      }
+      samStandby != null -> {
+        samsungStandbyResult(
+          cleanHost = cleanHost,
+          samStandby = samStandby,
+          pairingOpen = pairingOpen,
+          controlOpen = controlOpen,
+          sam8002Open = sam8002Open,
+          openAlternates = openAlternates,
+          combinedProbes = combinedProbes,
         )
       }
       else -> {
         val summary =
           when {
             openAlternates.isNotEmpty() ->
-              "Host $cleanHost responded on ${openAlternates.joinToString()}, but neither Android TV Remote v2 (6467/6466) nor Samsung Tizen WebSocket is active."
+              "Host $cleanHost responded on ${openAlternates.joinToString()}, but neither Android TV Remote v2 (6467/6466), ADB (5555), nor Samsung Tizen WebSocket is active."
             atvDiag?.outcome is AndroidTvProbeOutcome.UnsupportedDevice ->
               (atvDiag.outcome as AndroidTvProbeOutcome.UnsupportedDevice).error.userMessage
             atvDiag?.outcome is AndroidTvProbeOutcome.RemoteServiceNotAvailable ->
@@ -267,4 +310,66 @@ class DefaultProtocolDetector @Inject constructor(
       }
     }
   }
+
+  private fun isPortOpen(status: EndpointCheckStatus): Boolean =
+    status == EndpointCheckStatus.OPEN_TCP_ONLY ||
+      status == EndpointCheckStatus.OPEN_TLS_VERIFIED ||
+      status == EndpointCheckStatus.OPEN_HTTP_VERIFIED
+
+  private fun samsungCompatibleResult(
+    cleanHost: String,
+    samCompatible: SamsungProbeOutcome.Compatible,
+    pairingOpen: Boolean,
+    controlOpen: Boolean,
+    sam8001Open: Boolean,
+    sam8002Open: Boolean,
+    openAlternates: List<String>,
+    combinedProbes: List<EndpointProbeRecord>,
+  ) =
+    ProtocolDetectionResult(
+      host = cleanHost,
+      isReachable = true,
+      androidTvV2Ready = false,
+      samsungTizenReady = true,
+      pairingPort6467Reachable = pairingOpen,
+      controlPort6466Reachable = controlOpen,
+      samsungPort8001Open = sam8001Open,
+      samsungPort8002TlsOpen = sam8002Open,
+      samsungStandbyDetected = false,
+      detectedProtocolName = "Samsung Tizen WebSocket",
+      recommendedProtocol = ProtocolType.SAMSUNG_TIZEN_WS,
+      recommendedPort = samCompatible.port,
+      alternateServices = openAlternates,
+      testedEndpoints = combinedProbes,
+      summary =
+        "Verified Samsung Tizen Smart TV (${samCompatible.info.name}) on port ${samCompatible.port}.",
+    )
+
+  private fun samsungStandbyResult(
+    cleanHost: String,
+    samStandby: SamsungProbeOutcome.TvInStandby,
+    pairingOpen: Boolean,
+    controlOpen: Boolean,
+    sam8002Open: Boolean,
+    openAlternates: List<String>,
+    combinedProbes: List<EndpointProbeRecord>,
+  ) =
+    ProtocolDetectionResult(
+      host = cleanHost,
+      isReachable = true,
+      androidTvV2Ready = false,
+      samsungTizenReady = false,
+      pairingPort6467Reachable = pairingOpen,
+      controlPort6466Reachable = controlOpen,
+      samsungPort8001Open = true,
+      samsungPort8002TlsOpen = sam8002Open,
+      samsungStandbyDetected = true,
+      detectedProtocolName = "Samsung Tizen (Standby)",
+      recommendedProtocol = ProtocolType.SAMSUNG_TIZEN_WS,
+      recommendedPort = 8002,
+      alternateServices = openAlternates,
+      testedEndpoints = combinedProbes,
+      summary =
+        "${samStandby.info.name.ifBlank { "Samsung TV" }} responded in standby mode. Power on the TV before pairing or controlling.",
+    )
 }

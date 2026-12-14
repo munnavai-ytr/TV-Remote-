@@ -4,6 +4,7 @@ import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NexRemoteError
 import com.example.nexremote.core.common.NexRemoteLogger
 import com.example.nexremote.core.discovery.LocalDiscoveryService
+import com.example.nexremote.core.discovery.ProtocolDetector
 import com.example.nexremote.core.network.LocalNetworkAccessStatus
 import com.example.nexremote.core.network.LocalNetworkPermissionHelper
 import com.example.nexremote.core.network.NetworkMonitor
@@ -16,11 +17,14 @@ import com.example.nexremote.domain.model.CapabilityStatus
 import com.example.nexremote.domain.model.CommandResult
 import com.example.nexremote.domain.model.ConnectionState
 import com.example.nexremote.domain.model.DefaultRemoteLayout
+import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.DiscoveredDevice
 import com.example.nexremote.domain.model.ImeInputState
 import com.example.nexremote.domain.model.LanguagePreference
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.RemoteCommand
 import com.example.nexremote.domain.model.TvDevice
+import com.example.nexremote.drivers.AdbNetworkRemoteDriver
 import com.example.nexremote.domain.repository.CredentialRepository
 import com.example.nexremote.domain.repository.DeviceRepository
 import com.example.nexremote.domain.repository.DiscoveryRepository
@@ -100,7 +104,7 @@ class DiscoveryRepositoryImpl @Inject constructor(
     startScan(
       timeoutMs = timeoutMs,
       filter = com.example.nexremote.domain.model.DiscoveryScanFilter.AUTO_SMART,
-      includeSubnetFallback = false,
+      includeSubnetFallback = true,
     )
 
   override suspend fun startScan(
@@ -263,6 +267,7 @@ class DiscoveryRepositoryImpl @Inject constructor(
 class RemoteSessionRepositoryImpl @Inject constructor(
   private val driverRegistry: TvDriverRegistry,
   private val deviceRepository: DeviceRepository,
+  private val protocolDetector: ProtocolDetector,
   dispatchers: DispatcherProvider,
 ) : RemoteSessionRepository {
   private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
@@ -293,16 +298,85 @@ class RemoteSessionRepositoryImpl @Inject constructor(
     driverImeJob?.cancel()
     currentDriver?.disconnect()
 
-    val driver = driverRegistry.driverFor(device)
+    var effectiveDevice = device
+    var driver = driverRegistry.driverFor(effectiveDevice)
     currentDriver = driver
-    _activeDevice.value = device
-    _activeConnection.value = ConnectionState.Connecting(device)
+    _activeDevice.value = effectiveDevice
+    _activeConnection.value = ConnectionState.Connecting(effectiveDevice)
     _imeInputState.value = ImeInputState()
 
-    val resultState = driver.connect(device)
+    var resultState = driver.connect(effectiveDevice)
+
+    // Unified Smart Connect fallback: never stop at first failure for non-ADB/non-Walton devices
+    if (resultState !is ConnectionState.Connected &&
+      effectiveDevice.protocol != ProtocolType.ADB_NETWORK &&
+      effectiveDevice.protocol != ProtocolType.WALTON_COMPOSITE &&
+      effectiveDevice.deviceType != DeviceType.WALTON_TV_WITH_BOX &&
+      !effectiveDevice.ipAddress.isNullOrBlank()
+    ) {
+      val detection = protocolDetector.detectProtocols(host = effectiveDevice.ipAddress!!)
+      val resolvedProtocol = detection.recommendedProtocol
+      val sameRemoteV2Stack =
+        (resolvedProtocol == ProtocolType.ANDROID_TV_REMOTE_V2 ||
+          resolvedProtocol == ProtocolType.ANDROID_BOX_BRIDGE) &&
+          (effectiveDevice.protocol == ProtocolType.ANDROID_TV_REMOTE_V2 ||
+            effectiveDevice.protocol == ProtocolType.ANDROID_BOX_BRIDGE)
+      val shouldFallback =
+        resolvedProtocol != null &&
+          (resolvedProtocol == ProtocolType.ADB_NETWORK ||
+            resultState !is ConnectionState.PairingRequired ||
+            !sameRemoteV2Stack)
+      if (shouldFallback && resolvedProtocol != null) {
+        when (resolvedProtocol) {
+          ProtocolType.ADB_NETWORK -> {
+            driver.disconnect()
+            val adbDriver = driverRegistry.driverForProtocol(ProtocolType.ADB_NETWORK)
+            val adbDevice =
+              effectiveDevice.copy(
+                deviceType = DeviceType.ANDROID_TV_BOX,
+                port = AdbNetworkRemoteDriver.DEFAULT_ADB_PORT,
+                protocol = ProtocolType.ADB_NETWORK,
+                isPaired = true,
+                capabilities = adbDriver.supportedCapabilities,
+              )
+            driver = adbDriver
+            currentDriver = adbDriver
+            effectiveDevice = adbDevice
+            _activeDevice.value = adbDevice
+            _activeConnection.value = ConnectionState.Connecting(adbDevice)
+            resultState = adbDriver.connect(adbDevice)
+          }
+          ProtocolType.ANDROID_TV_REMOTE_V2,
+          ProtocolType.ANDROID_BOX_BRIDGE,
+          ProtocolType.SAMSUNG_TIZEN_WS -> {
+            if (resolvedProtocol != effectiveDevice.protocol) {
+              driver.disconnect()
+              val fallbackDriver = driverRegistry.driverForProtocol(resolvedProtocol)
+              val fallbackDevice =
+                effectiveDevice.copy(
+                  port = detection.recommendedPort ?: resolvedProtocol.defaultPort,
+                  protocol = resolvedProtocol,
+                  capabilities = fallbackDriver.supportedCapabilities,
+                )
+              driver = fallbackDriver
+              currentDriver = fallbackDriver
+              effectiveDevice = fallbackDevice
+              _activeDevice.value = fallbackDevice
+              _activeConnection.value = ConnectionState.Connecting(fallbackDevice)
+              resultState = fallbackDriver.connect(fallbackDevice)
+            }
+          }
+          else -> Unit
+        }
+      }
+    }
+
     _activeConnection.value = resultState
     if (resultState is ConnectionState.Connected) {
-      deviceRepository.updateLastConnected(device.id, System.currentTimeMillis())
+      val connectedDevice =
+        resultState.device.copy(lastConnectedEpochMs = System.currentTimeMillis())
+      _activeDevice.value = connectedDevice
+      deviceRepository.saveOrUpdateDevice(connectedDevice)
     } else if (resultState is ConnectionState.AuthenticationFailed &&
       resultState.credentialsInvalidated
     ) {

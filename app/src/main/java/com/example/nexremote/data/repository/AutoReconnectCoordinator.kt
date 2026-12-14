@@ -52,21 +52,24 @@ class AutoReconnectCoordinator @Inject constructor(
   fun start() {
     if (!started.compareAndSet(false, true)) return
 
-    // 1. Trigger on startup / Wi-Fi becoming available
+    // 1. Trigger on startup / Wi-Fi becoming available (including IP/SSID transitions)
     scope.launch {
       networkMonitor.state
-        .map { it.isLocalNetworkAvailable }
+        .map { it.isLocalNetworkAvailable to it.localIpv4Address }
         .distinctUntilChanged()
-        .collect { lanUp ->
+        .collect { (lanUp, _) ->
           if (!lanUp) {
             reconnectJob?.cancel()
             return@collect
           }
           val state = sessionRepository.activeConnection.value
-          if (state is ConnectionState.Disconnected &&
-            !sessionRepository.isUserDisconnected.value
+          if ((state is ConnectionState.Disconnected || state is ConnectionState.Error) &&
+            !sessionRepository.isUserDisconnected.value &&
+            reconnectJob?.isActive != true
           ) {
-            launchBoundedReconnect(preferredDevice = null)
+            launchBoundedReconnect(
+              preferredDevice = (state as? ConnectionState.Error)?.device ?: sessionRepository.activeDevice.value
+            )
           }
         }
     }
@@ -74,15 +77,20 @@ class AutoReconnectCoordinator @Inject constructor(
     // 2. Recover cleanly when an active session drops unexpectedly while LAN stays connected
     scope.launch {
       sessionRepository.activeConnection.collect { state ->
-        if (state is ConnectionState.Error &&
-          !state.isProtocolPending &&
-          state.device != null &&
-          state.device.isPaired &&
+        val candidate =
+          when (state) {
+            is ConnectionState.Error ->
+              state.device?.takeIf { !state.isProtocolPending && (it.isPaired || it.protocol == ProtocolType.ADB_NETWORK) }
+            ConnectionState.Disconnected ->
+              sessionRepository.activeDevice.value?.takeIf { it.isPaired || it.protocol == ProtocolType.ADB_NETWORK }
+            else -> null
+          }
+        if (candidate != null &&
           !sessionRepository.isUserDisconnected.value &&
           networkMonitor.state.value.isLocalNetworkAvailable &&
           reconnectJob?.isActive != true
         ) {
-          launchBoundedReconnect(preferredDevice = state.device)
+          launchBoundedReconnect(preferredDevice = candidate)
         }
       }
     }
@@ -96,7 +104,9 @@ class AutoReconnectCoordinator @Inject constructor(
         if (!settings.autoReconnectEnabled) return@launch
 
         val target = preferredDevice ?: selectReconnectTarget() ?: return@launch
-        if (!target.isPaired || target.ipAddress.isNullOrBlank()) return@launch
+        if ((!target.isPaired && target.protocol != ProtocolType.ADB_NETWORK) || target.ipAddress.isNullOrBlank()) {
+          return@launch
+        }
 
         for (attempt in 1..ReconnectBackoffPolicy.MAX_ATTEMPTS) {
           if (sessionRepository.isUserDisconnected.value ||
@@ -127,7 +137,7 @@ class AutoReconnectCoordinator @Inject constructor(
           )
           when (val result = sessionRepository.connect(target)) {
             is ConnectionState.Connected -> {
-              deviceRepository.updateLastConnected(target.id, System.currentTimeMillis())
+              deviceRepository.updateLastConnected(result.device.id, System.currentTimeMillis())
               return@launch
             }
             is ConnectionState.AuthenticationFailed,

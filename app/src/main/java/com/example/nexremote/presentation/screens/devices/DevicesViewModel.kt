@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
+import com.example.nexremote.core.diagnostics.DiagnosticFailureCase
 import com.example.nexremote.core.diagnostics.DiagnosticRequest
 import com.example.nexremote.core.diagnostics.LatestDiagnosticStore
 import com.example.nexremote.core.hardware.CecHardwareReport
@@ -202,9 +203,19 @@ class DevicesViewModel @Inject constructor(
       )
     diagnosticStore.recordReport(bundle.report, bundle.compatibilityMatrix)
     val detectedProto = bundle.report.deviceInfo.protocolDetected
-    val isSamsung = detectedProto.contains("Samsung", ignoreCase = true)
+    val isAdbResolved =
+      bundle.report.deviceInfo.protocolExpected == ProtocolType.ADB_NETWORK.displayName ||
+        detectedProto.contains("ADB", ignoreCase = true) ||
+        bundle.report.failureCase == DiagnosticFailureCase.CASE_ADB_PORT_CLOSED ||
+        bundle.report.failureCase == DiagnosticFailureCase.CASE_ADB_AUTH_REQUIRED
+    val isSamsung = !isAdbResolved && detectedProto.contains("Samsung", ignoreCase = true)
     val resolvedType =
-      mode.mappedType ?: if (isSamsung) DeviceType.SAMSUNG_SMART_TV else DeviceType.ANDROID_TV
+      when {
+        isAdbResolved -> DeviceType.ANDROID_TV_BOX
+        mode.mappedType != null -> mode.mappedType
+        isSamsung -> DeviceType.SAMSUNG_SMART_TV
+        else -> DeviceType.ANDROID_TV
+      }
     val resolvedBrand =
       when (resolvedType) {
         DeviceType.ANDROID_TV -> DeviceBrand.ANDROID_TV
@@ -214,11 +225,32 @@ class DevicesViewModel @Inject constructor(
         DeviceType.WALTON_TV_WITH_BOX -> DeviceBrand.WALTON
       }
     val resolvedProtocol =
-      if (isSamsung) ProtocolType.SAMSUNG_TIZEN_WS
-      else driverRegistry.defaultProtocolFor(resolvedType)
-    val resolvedPort = portOverride ?: if (isSamsung) 8002 else 6466
+      when {
+        isAdbResolved -> ProtocolType.ADB_NETWORK
+        isSamsung -> ProtocolType.SAMSUNG_TIZEN_WS
+        else -> driverRegistry.defaultProtocolFor(resolvedType)
+      }
+    val resolvedPort =
+      portOverride
+        ?: when {
+          isAdbResolved -> AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
+          isSamsung -> 8002
+          else -> 6466
+        }
     val resolvedName =
-      name?.takeIf { it.isNotBlank() } ?: "${resolvedType.shortLabel} ($cleanHost)"
+      name?.takeIf { it.isNotBlank() }
+        ?: if (isAdbResolved) "Android TV Box (ADB) ($cleanHost)" else "${resolvedType.shortLabel} ($cleanHost)"
+    val safeDetails = bundle.report.errorDetails.safeMessage
+    val friendlyError =
+      if (!bundle.report.isCompatible && isAdbResolved && !safeDetails.isNullOrBlank()) {
+        safeDetails.substringBefore(" | ").ifBlank { bundle.report.plainSummary }
+      } else {
+        bundle.report.plainSummary
+      }
+    val rawError =
+      if (!bundle.report.isCompatible && isAdbResolved && safeDetails != null && safeDetails.contains(" | ")) {
+        safeDetails.substringAfter(" | ").takeIf { it.isNotBlank() }
+      } else null
     return ManualVerificationOutcome(
       isCompatible = bundle.report.isCompatible,
       resolvedHost = cleanHost,
@@ -227,10 +259,11 @@ class DevicesViewModel @Inject constructor(
       resolvedBrand = resolvedBrand,
       resolvedType = resolvedType,
       resolvedProtocol = resolvedProtocol,
-      detectedProtocolSummary = detectedProto,
-      plainExplanation = bundle.report.plainSummary,
+      detectedProtocolSummary = if (isAdbResolved) "ADB-over-network ($resolvedPort)" else detectedProto,
+      plainExplanation = friendlyError,
       suggestedFix = bundle.report.suggestedActions.firstOrNull(),
-      errorMessage = if (bundle.report.isCompatible) null else bundle.report.plainSummary,
+      errorMessage = if (bundle.report.isCompatible) null else friendlyError,
+      rawExceptionInfo = rawError,
     )
   }
 

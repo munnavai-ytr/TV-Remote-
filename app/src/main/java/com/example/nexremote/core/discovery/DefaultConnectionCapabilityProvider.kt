@@ -59,7 +59,9 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
           protocol == ProtocolType.SAMSUNG_TIZEN_WS)
     val adbReady =
       protocol == ProtocolType.ADB_NETWORK &&
-        (detection?.detectedProtocolName == "ADB-over-network" || (!hasLiveDetection && isPaired))
+        (detection?.detectedProtocolName == "ADB-over-network" ||
+          discovered?.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI ||
+          (!hasLiveDetection && isPaired))
 
     val protocolVerified = atvReady || samsungReady || adbReady
     val discoveryEvidence =

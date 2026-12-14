@@ -22,16 +22,18 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 
 /**
- * Controlled, user-initiated bounded local-subnet fallback scanner.
- * Only scans private/link-local LAN IPv4 addresses within the phone's active /24 subnet
- * when router AP isolation / multicast filtering blocks mDNS and SSDP broadcasts.
+ * High-concurrency bounded local-subnet scanner covering the phone's full private /24 subnet
+ * (1..254, excluding self) with parallel host & port probing in ~6-8 seconds max.
+ * Never scans non-private/internet IPv4 addresses.
  */
 @Singleton
 class SubnetFallbackDiscoveryProvider @Inject constructor(
@@ -44,24 +46,26 @@ class SubnetFallbackDiscoveryProvider @Inject constructor(
   private val cancelled = AtomicBoolean(false)
 
   override fun discover(timeoutMs: Long): Flow<List<DiscoveredDevice>> =
-    flow {
+    channelFlow {
       cancelled.set(false)
       val lan = networkMonitor.state.value
       val phoneIp = lan.localIpv4Address
       if (!lan.isLocalNetworkAvailable || phoneIp.isNullOrBlank()) {
-        emit(emptyList())
-        return@flow
+        send(emptyList())
+        return@channelFlow
       }
 
       val candidates = computeBoundedLocalSubnetTargets(phoneIp)
       if (candidates.isEmpty()) {
-        emit(emptyList())
-        return@flow
+        send(emptyList())
+        return@channelFlow
       }
 
       val foundByHost = ConcurrentHashMap<String, DiscoveredDevice>()
-      val semaphore = Semaphore(MAX_CONCURRENT_PROBES)
-      val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(1_500L, 6_000L)
+      val emitMutex = Mutex()
+      val hostSemaphore = Semaphore(MAX_CONCURRENT_HOSTS)
+      val socketSemaphore = Semaphore(MAX_CONCURRENT_SOCKETS)
+      val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(5_000L, 8_000L)
 
       coroutineScope {
         val jobs =
@@ -70,13 +74,16 @@ class SubnetFallbackDiscoveryProvider @Inject constructor(
               if (cancelled.get() || !currentCoroutineContext().isActive || System.currentTimeMillis() >= deadline) {
                 return@async
               }
-              semaphore.withPermit {
+              hostSemaphore.withPermit {
                 if (cancelled.get() || !currentCoroutineContext().isActive || System.currentTimeMillis() >= deadline) {
                   return@withPermit
                 }
-                val device = probeCandidateHost(targetIp)
+                val device = probeCandidateHost(targetIp, socketSemaphore, deadline)
                 if (device != null) {
                   foundByHost[targetIp] = device
+                  emitMutex.withLock {
+                    send(foundByHost.values.sortedBy { it.name })
+                  }
                 }
               }
             }
@@ -84,72 +91,145 @@ class SubnetFallbackDiscoveryProvider @Inject constructor(
         jobs.awaitAll()
       }
 
-      emit(foundByHost.values.sortedBy { it.name })
+      send(foundByHost.values.sortedBy { it.name })
     }.flowOn(dispatchers.io)
+
+  internal suspend fun scanTargetHosts(
+    hosts: List<String>,
+    timeoutMs: Long = 7_000L,
+  ): List<DiscoveredDevice> {
+    if (hosts.isEmpty()) return emptyList()
+    cancelled.set(false)
+    val foundByHost = ConcurrentHashMap<String, DiscoveredDevice>()
+    val hostSemaphore = Semaphore(MAX_CONCURRENT_HOSTS)
+    val socketSemaphore = Semaphore(MAX_CONCURRENT_SOCKETS)
+    val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(1_500L, 8_000L)
+
+    coroutineScope {
+      hosts.map { targetIp ->
+        async {
+          if (cancelled.get() || !currentCoroutineContext().isActive || System.currentTimeMillis() >= deadline) {
+            return@async
+          }
+          hostSemaphore.withPermit {
+            if (cancelled.get() || !currentCoroutineContext().isActive || System.currentTimeMillis() >= deadline) {
+              return@withPermit
+            }
+            val device = probeCandidateHost(targetIp, socketSemaphore, deadline)
+            if (device != null) {
+              foundByHost[targetIp] = device
+            }
+          }
+        }
+      }.awaitAll()
+    }
+    return foundByHost.values.sortedBy { it.name }
+  }
 
   override fun stop() {
     cancelled.set(true)
   }
 
-  private fun probeCandidateHost(host: String): DiscoveredDevice? {
-    val openProbes = mutableListOf<EndpointProbeRecord>()
-    for ((port, label) in TARGET_PORTS) {
-      if (cancelled.get()) return null
-      val startNs = System.nanoTime()
-      val isOpen =
-        runCatching {
-            Socket().use { socket ->
-              socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-              true
+  private suspend fun probeCandidateHost(
+    host: String,
+    socketSemaphore: Semaphore,
+    deadlineMs: Long,
+  ): DiscoveredDevice? = coroutineScope {
+    val openProbes =
+      TARGET_PORTS.map { (port, label) ->
+        async {
+          if (cancelled.get() || System.currentTimeMillis() >= deadlineMs) return@async null
+          socketSemaphore.withPermit {
+            if (cancelled.get() || System.currentTimeMillis() >= deadlineMs) return@withPermit null
+            val startNs = System.nanoTime()
+            val isOpen =
+              runCatching {
+                Socket().use { socket ->
+                  socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                  true
+                }
+              }.getOrDefault(false)
+            if (isOpen) {
+              val latency = (System.nanoTime() - startNs) / 1_000_000L
+              EndpointProbeRecord(
+                port = port,
+                label = label,
+                status = EndpointCheckStatus.OPEN_TCP_ONLY,
+                latencyMs = latency,
+                detail = "TCP $port responded during /24 subnet scan (${latency}ms)",
+              )
+            } else {
+              null
             }
           }
-          .getOrDefault(false)
-      if (isOpen) {
-        val latency = (System.nanoTime() - startNs) / 1_000_000L
-        openProbes.add(
-          EndpointProbeRecord(
-            port = port,
-            label = label,
-            status = EndpointCheckStatus.OPEN_TCP_ONLY,
-            latencyMs = latency,
-            detail = "TCP $port responded during bounded subnet fallback (${latency}ms)",
-          )
-        )
-      }
-    }
+        }
+      }.awaitAll().filterNotNull()
 
-    if (openProbes.isEmpty()) return null
+    if (openProbes.isEmpty()) return@coroutineScope null
 
     NexRemoteLogger.d(
       "SubnetFallback",
       "Discovered responsive LAN host $host on ports: ${openProbes.joinToString { it.port.toString() }}",
     )
 
-    val hasAtvPorts = openProbes.any { it.port == 6467 || it.port == 6466 }
-    val hasSamsungPorts = openProbes.any { it.port == 8002 || it.port == 8001 }
-    val hasCastPorts = openProbes.any { it.port == 8008 || it.port == 8009 }
-    val hasAdb = openProbes.any { it.port == 5555 }
+    val openPorts = openProbes.map { it.port }.toSet()
+    val hasAtvPorts = 6467 in openPorts || 6466 in openPorts
+    val hasAdb = 5555 in openPorts
+    val hasSamsungPorts = 8002 in openPorts || 8001 in openPorts
+    val clearLabels = clearProtocolLabels(openPorts)
 
     val (brand, deviceType, protocolHint, primaryPort) =
       when {
         hasAtvPorts ->
-          Quad(DeviceBrand.ANDROID_TV, DeviceType.ANDROID_TV, ProtocolType.ANDROID_TV_REMOTE_V2, 6466)
+          Quad(
+            DeviceBrand.ANDROID_TV,
+            DeviceType.ANDROID_TV,
+            ProtocolType.ANDROID_TV_REMOTE_V2,
+            if (6467 in openPorts) 6467 else 6466,
+          )
+        hasAdb ->
+          Quad(
+            DeviceBrand.ANDROID_BOX,
+            DeviceType.ANDROID_TV_BOX,
+            ProtocolType.ADB_NETWORK,
+            5555,
+          )
         hasSamsungPorts ->
-          Quad(DeviceBrand.SAMSUNG, DeviceType.SAMSUNG_SMART_TV, ProtocolType.SAMSUNG_TIZEN_WS, 8002)
-        hasCastPorts || hasAdb ->
-          Quad(DeviceBrand.ANDROID_BOX, DeviceType.ANDROID_TV_BOX, ProtocolType.ANDROID_BOX_BRIDGE, openProbes.first().port)
+          Quad(
+            DeviceBrand.SAMSUNG,
+            DeviceType.SAMSUNG_SMART_TV,
+            ProtocolType.SAMSUNG_TIZEN_WS,
+            if (8002 in openPorts) 8002 else 8001,
+          )
         else ->
-          Quad(DeviceBrand.GENERIC, DeviceType.ANDROID_TV, ProtocolType.UNCONFIGURED, openProbes.first().port)
+          Quad(
+            DeviceBrand.GENERIC,
+            DeviceType.ANDROID_TV,
+            ProtocolType.UNCONFIGURED,
+            openProbes.first().port,
+          )
       }
 
     val status =
-      if (hasAtvPorts || hasSamsungPorts) {
-        CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION
-      } else {
-        CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN
+      when {
+        hasAtvPorts || hasSamsungPorts -> CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION
+        hasAdb -> CompatibilityStatus.COMPATIBLE_ADB_WIFI
+        else -> CompatibilityStatus.DETECTED_PROTOCOL_UNKNOWN
       }
 
-    return DiscoveredDevice(
+    val readinessSummary =
+      when {
+        hasAdb && !hasAtvPorts ->
+          "ADB port 5555 is open (${clearLabels.joinToString()}). Tap Connect for 1-tap ADB control."
+        hasAtvPorts ->
+          "Open ports: ${clearLabels.joinToString()}. Verifying Android TV Remote v2 TLS handshake."
+        hasSamsungPorts ->
+          "Open ports: ${clearLabels.joinToString()}. Verifying Samsung Tizen WebSocket."
+        else ->
+          "Found on LAN (${clearLabels.joinToString()})."
+      }
+
+    DiscoveredDevice(
       id = "subnet_${host}_$primaryPort",
       name = "LAN Host ($host)",
       hostAddress = host,
@@ -160,10 +240,9 @@ class SubnetFallbackDiscoveryProvider @Inject constructor(
       protocolHint = protocolHint,
       compatibilityStatus = status,
       discoveryMethods = setOf(DiscoveryMethod.SUBNET_PROBE),
-      detectedProtocols = openProbes.map { it.label },
+      detectedProtocols = clearLabels,
       testedEndpoints = openProbes,
-      readinessSummary =
-        "Found via bounded subnet probe (${openProbes.joinToString { it.label }}). Protocol verification required.",
+      readinessSummary = readinessSummary,
     )
   }
 
@@ -175,21 +254,43 @@ class SubnetFallbackDiscoveryProvider @Inject constructor(
   )
 
   companion object {
-    private const val MAX_CONCURRENT_PROBES = 16
-    private const val CONNECT_TIMEOUT_MS = 280
+    const val MAX_CONCURRENT_HOSTS = 128
+    const val MAX_CONCURRENT_SOCKETS = 360
+    const val CONNECT_TIMEOUT_MS = 350
 
     val TARGET_PORTS =
       listOf(
-        6467 to "Android TV Pairing (6467)",
+        5555 to "ADB TCP (5555)",
         6466 to "Android TV Control (6466)",
+        6467 to "Android TV Pairing (6467)",
         8002 to "Samsung Tizen WSS (8002)",
         8001 to "Samsung Tizen HTTP (8001)",
         8008 to "Cast HTTP (8008)",
         8009 to "Cast TLS (8009)",
-        5555 to "ADB TCP (5555)",
         8060 to "Roku ECP (8060)",
         3000 to "LG webOS WS (3000)",
       )
+
+    fun clearProtocolLabelForPort(port: Int): String? =
+      when (port) {
+        6467, 6466 -> "Android TV Remote"
+        5555 -> "ADB"
+        8002, 8001 -> "Samsung"
+        8008, 8009 -> "Cast"
+        8060 -> "Roku"
+        3000 -> "LG webOS"
+        else -> null
+      }
+
+    fun clearProtocolLabels(ports: Collection<Int>): List<String> =
+      buildList {
+        if (6467 in ports || 6466 in ports) add("Android TV Remote")
+        if (5555 in ports) add("ADB")
+        if (8002 in ports || 8001 in ports) add("Samsung")
+        if (8008 in ports || 8009 in ports) add("Cast")
+        if (8060 in ports) add("Roku")
+        if (3000 in ports) add("LG webOS")
+      }
 
     fun computeBoundedLocalSubnetTargets(phoneIp: String): List<String> {
       if (!NetworkMonitor.isPrivateOrLinkLocalIpv4(phoneIp)) return emptyList()

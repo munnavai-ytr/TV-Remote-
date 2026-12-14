@@ -64,7 +64,7 @@ interface ConnectionCapabilityProvider {
 }
 
 data class DiscoveryScanOptions(
-  val timeoutMs: Long = 8_000L,
+  val timeoutMs: Long = 7_500L,
   val filter: DiscoveryScanFilter = DiscoveryScanFilter.AUTO_SMART,
-  val includeSubnetFallback: Boolean = false,
+  val includeSubnetFallback: Boolean = true,
 )

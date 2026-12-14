@@ -2,6 +2,7 @@ package com.example.nexremote.domain.model
 
 enum class CompatibilityStatus(val label: String) {
   COMPATIBLE_ANDROID_TV_V2("Compatible · Android TV Remote v2"),
+  COMPATIBLE_ADB_WIFI("Compatible · ADB (Wi-Fi)"),
   COMPATIBLE_SAMSUNG_TIZEN("Compatible · Samsung Tizen"),
   COMPATIBLE_PAIRING_REQUIRED("Compatible — Pairing Required"),
   PARTIALLY_COMPATIBLE("Partially Compatible"),

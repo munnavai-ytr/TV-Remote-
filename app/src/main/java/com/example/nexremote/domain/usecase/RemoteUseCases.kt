@@ -18,7 +18,7 @@ class DiscoverDevicesUseCase @Inject constructor(
     timeoutMs: Long = 8_000L,
     filter: com.example.nexremote.domain.model.DiscoveryScanFilter =
       com.example.nexremote.domain.model.DiscoveryScanFilter.AUTO_SMART,
-    includeSubnetFallback: Boolean = false,
+    includeSubnetFallback: Boolean = true,
   ): Flow<List<DiscoveredDevice>> =
     discoveryRepository.startScan(
       timeoutMs = timeoutMs,

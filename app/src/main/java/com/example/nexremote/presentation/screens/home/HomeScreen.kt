@@ -344,9 +344,16 @@ fun HomeScreen(
                   style = MaterialTheme.typography.titleMedium,
                   color = MaterialTheme.colorScheme.onSurface,
                 )
+                val protoTag =
+                  discovered.detectedProtocols.joinToString(" · ").takeIf { it.isNotBlank() }
                 Text(
                   text =
-                    "${discovered.inferredBrand.displayName} · ${discovered.inferredDeviceType.shortLabel}",
+                    listOfNotNull(
+                        discovered.inferredBrand.displayName,
+                        discovered.inferredDeviceType.shortLabel,
+                        protoTag,
+                      )
+                      .joinToString(" · "),
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -361,21 +368,26 @@ fun HomeScreen(
                   color =
                     when (discovered.compatibilityStatus) {
                       CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2,
-                      CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN -> EmeraldOnline
-                      CompatibilityStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+                      CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN,
+                      CompatibilityStatus.COMPATIBLE_ADB_WIFI,
+                      CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED -> EmeraldOnline
+                      CompatibilityStatus.UNSUPPORTED,
+                      CompatibilityStatus.DEVICE_UNREACHABLE,
+                      CompatibilityStatus.PERMISSION_REQUIRED -> MaterialTheme.colorScheme.error
                       else -> AmberSignal
                     },
                 )
               }
-              val isAdbDiscovered = discovered.protocolHint == ProtocolType.ADB_NETWORK
+              val isAdbDiscovered =
+                discovered.protocolHint == ProtocolType.ADB_NETWORK ||
+                  discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI
               FilledTonalButton(
                 onClick = {
-                  val saved = viewModel.saveDiscoveredDevice(discovered)
-                  if (isAdbDiscovered || saved.protocol == ProtocolType.ADB_NETWORK) {
-                    viewModel.connectDirectDevice(saved, onNavigateToRemote)
-                  } else {
-                    onNavigateToPairing(saved)
-                  }
+                  viewModel.connectDiscoveredDevice(
+                    discovered = discovered,
+                    onNavigateToPairing = onNavigateToPairing,
+                    onNavigateToRemote = onNavigateToRemote,
+                  )
                 },
                 modifier = Modifier.testTag("pair_discovered_${discovered.id}"),
               ) {

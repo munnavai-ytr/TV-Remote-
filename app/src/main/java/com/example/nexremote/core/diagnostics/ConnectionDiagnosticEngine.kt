@@ -90,6 +90,26 @@ class ConnectionDiagnosticEngine @Inject constructor(
         null
       }
 
+    // When Auto Detect (expectedProtocol == null) falls back to ADB (port 5555 open), run real ADB verification
+    if (request.expectedProtocol == null &&
+      detection?.recommendedProtocol == ProtocolType.ADB_NETWORK
+    ) {
+      return runAdbDiagnostics(
+        request = request,
+        cleanHost = cleanHost,
+        startMs = startMs,
+        timestampIso = timestampIso,
+        appVersion = appVersion,
+        lanState = lanState,
+        permissionGranted = permissionGranted,
+        permissionText = permissionText,
+        subnetMatch = subnetMatch,
+        validHost = validHost,
+        shouldRunNetworkProbes = shouldRunNetworkProbes,
+        priorEndpoints = detection.testedEndpoints,
+      )
+    }
+
     val probeElapsedMs = System.currentTimeMillis() - startMs
 
     val isCompatible =
@@ -548,6 +568,7 @@ class ConnectionDiagnosticEngine @Inject constructor(
     subnetMatch: com.example.nexremote.core.network.SubnetMatchResult,
     validHost: Boolean,
     shouldRunNetworkProbes: Boolean,
+    priorEndpoints: List<EndpointProbeRecord> = emptyList(),
   ): DiagnosticRunBundle {
     val adbPort = request.controlPortOverride?.takeIf { it > 0 } ?: AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
     val adbOutcome: AdbVerificationOutcome? =
@@ -651,7 +672,8 @@ class ConnectionDiagnosticEngine @Inject constructor(
           },
       )
 
-    val endpointProbes = listOf(tcpProbe, handshakeProbe)
+    val endpointProbes =
+      (listOf(tcpProbe, handshakeProbe) + priorEndpoints.filter { it.port != adbPort })
     val protocolTests =
       if (adbOutcome == null) {
         listOf(

@@ -38,7 +38,9 @@ class DefaultDeviceIdentifier @Inject constructor() : DeviceIdentifier {
     val mergedMethods = existing.discoveryMethods + candidate.discoveryMethods
     val mergedProtocols = (existing.detectedProtocols + candidate.detectedProtocols).distinct()
     val mergedEndpoints =
-      (endpointProbes + primary.testedEndpoints + secondary.testedEndpoints).distinctBy { it.port }
+      (endpointProbes + primary.testedEndpoints + secondary.testedEndpoints)
+        .sortedByDescending { endpointStatusWeight(it.status) }
+        .distinctBy { it.port }
     val mergedServices =
       (primary.advertisedServices + secondary.advertisedServices).distinctBy {
         "${it.serviceType}:${it.port}"
@@ -62,10 +64,23 @@ class DefaultDeviceIdentifier @Inject constructor() : DeviceIdentifier {
     )
   }
 
+  private fun endpointStatusWeight(status: com.example.nexremote.domain.model.EndpointCheckStatus): Int =
+    when (status) {
+      com.example.nexremote.domain.model.EndpointCheckStatus.OPEN_TLS_VERIFIED -> 7
+      com.example.nexremote.domain.model.EndpointCheckStatus.OPEN_HTTP_VERIFIED -> 6
+      com.example.nexremote.domain.model.EndpointCheckStatus.TLS_HANDSHAKE_FAILED -> 5
+      com.example.nexremote.domain.model.EndpointCheckStatus.OPEN_TCP_ONLY -> 4
+      com.example.nexremote.domain.model.EndpointCheckStatus.CONNECTION_REFUSED -> 3
+      com.example.nexremote.domain.model.EndpointCheckStatus.TIMED_OUT -> 2
+      com.example.nexremote.domain.model.EndpointCheckStatus.UNREACHABLE -> 1
+      com.example.nexremote.domain.model.EndpointCheckStatus.NOT_TESTED -> 0
+    }
+
   private fun priorityScore(device: DiscoveredDevice): Int {
     var score = 0
     if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2) score += 100
     if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN) score += 95
+    if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI) score += 92
     if (device.compatibilityStatus == CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED) score += 90
     if (device.serviceType.contains("androidtvremote2")) score += 50
     if (device.inferredBrand != DeviceBrand.GENERIC) score += 10

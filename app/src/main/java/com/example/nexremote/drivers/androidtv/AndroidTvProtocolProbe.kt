@@ -16,6 +16,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 /**
@@ -78,9 +81,9 @@ class AndroidTvProtocolProbe @Inject constructor(
   companion object {
     const val DEFAULT_CONTROL_PORT = 6466
     const val DEFAULT_PAIRING_PORT = 6467
-    private const val CONNECT_TIMEOUT_MS = 2_200
-    private const val TLS_HANDSHAKE_TIMEOUT_MS = 2_800
-    private const val ALT_PORT_TIMEOUT_MS = 650
+    private const val CONNECT_TIMEOUT_MS = 1_400
+    private const val TLS_HANDSHAKE_TIMEOUT_MS = 2_000
+    private const val ALT_PORT_TIMEOUT_MS = 380
   }
 
   suspend fun probeHost(
@@ -124,6 +127,9 @@ class AndroidTvProtocolProbe @Inject constructor(
         )
       }
 
+      val altProbesDeferred =
+        if (scanAlternateServices) async { probeAlternateTvServices(host) } else null
+
       val pairingResult = probeTlsEndpoint(host, pairingPort, "Android TV Pairing ($pairingPort)")
       val controlResult =
         if (pairingResult.record.status == EndpointCheckStatus.OPEN_TLS_VERIFIED) {
@@ -142,7 +148,7 @@ class AndroidTvProtocolProbe @Inject constructor(
           "Probe",
           "Verified Android TV Remote v2 TLS pairing endpoint at $host:$pairingPort (control=$controlOpen)",
         )
-        val altProbes = if (scanAlternateServices) probeAlternateTvServices(host) else emptyList()
+        val altProbes = altProbesDeferred?.await().orEmpty()
         return@withContext AndroidTvEndpointDiagnosis(
           host = host,
           controlPort = controlPort,
@@ -168,7 +174,7 @@ class AndroidTvProtocolProbe @Inject constructor(
           "Probe",
           "Verified Android TV Remote v2 TLS control endpoint at $host:$controlPort (pairing=$pairingPort closed)",
         )
-        val altProbes = if (scanAlternateServices) probeAlternateTvServices(host) else emptyList()
+        val altProbes = altProbesDeferred?.await().orEmpty()
         return@withContext AndroidTvEndpointDiagnosis(
           host = host,
           controlPort = controlPort,
@@ -188,7 +194,7 @@ class AndroidTvProtocolProbe @Inject constructor(
         )
       }
 
-      val altProbes = if (scanAlternateServices) probeAlternateTvServices(host) else emptyList()
+      val altProbes = altProbesDeferred?.await().orEmpty()
       val openAlternateLabels =
         altProbes
           .filter {
@@ -312,18 +318,18 @@ class AndroidTvProtocolProbe @Inject constructor(
       )
     }
 
-  fun probeAlternateTvServices(host: String): List<EndpointProbeRecord> {
+  suspend fun probeAlternateTvServices(host: String): List<EndpointProbeRecord> = coroutineScope {
     val targets =
       listOf(
+        5555 to "ADB TCP (5555)",
+        8002 to "Samsung Tizen WSS (8002)",
+        8001 to "Samsung Tizen HTTP (8001)",
         8008 to "Cast HTTP / DIAL (8008)",
         8009 to "Cast TLS (8009)",
-        8001 to "Samsung Tizen HTTP (8001)",
-        8002 to "Samsung Tizen WSS (8002)",
-        5555 to "ADB TCP (5555)",
         8060 to "Roku ECP (8060)",
         3000 to "LG webOS WS (3000)",
       )
-    return targets.map { (port, label) -> probeSimpleTcp(host, port, label, ALT_PORT_TIMEOUT_MS) }
+    targets.map { (port, label) -> async { probeSimpleTcp(host, port, label, ALT_PORT_TIMEOUT_MS) } }.awaitAll()
   }
 
   private fun probeControlAfterPairingSuccess(host: String, controlPort: Int): InternalProbeResult {
