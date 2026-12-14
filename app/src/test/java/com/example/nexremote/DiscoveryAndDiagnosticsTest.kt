@@ -68,6 +68,8 @@ import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.model.WaltonCompositeGroup
 import com.example.nexremote.domain.repository.CredentialRepository
 import com.example.nexremote.domain.repository.DeviceRepository
+import com.example.nexremote.domain.repository.RemoteSessionRepository
+import com.example.nexremote.domain.usecase.ConnectToDeviceUseCase
 import com.example.nexremote.domain.usecase.ManageSavedDevicesUseCase
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
@@ -432,6 +434,7 @@ class DiscoveryAndDiagnosticsTest {
         diagnosticProvider = provider,
         exporter = JsonDiagnosticReportExporter(),
         diagnosticStore = store,
+        deviceRepository = createNoOpDeviceRepo(),
       )
 
     composeRule.setContent {
@@ -511,26 +514,21 @@ class DiscoveryAndDiagnosticsTest {
         override suspend fun runDiagnostics(request: DiagnosticRequest) =
           DiagnosticRunBundle(sampleReport, sampleMatrix)
       }
-    val fakeDeviceRepo =
-      object : DeviceRepository {
-        override fun observeSavedDevices(): Flow<List<TvDevice>> = flowOf(emptyList())
-        override fun observeWaltonGroups(): Flow<List<WaltonCompositeGroup>> = flowOf(emptyList())
-        override suspend fun getDeviceById(deviceId: String): TvDevice? = null
-        override suspend fun saveOrUpdateDevice(device: TvDevice) = Unit
-        override suspend fun renameDevice(deviceId: String, newName: String) = Unit
-        override suspend fun markPaired(deviceId: String, credentialRefId: String) = Unit
-        override suspend fun clearPairing(deviceId: String) = Unit
-        override suspend fun updateLastConnected(deviceId: String, timestampMs: Long) = Unit
-        override suspend fun deleteDevice(deviceId: String) = Unit
-        override suspend fun saveWaltonGroup(
-          name: String,
-          primaryBoxDeviceId: String,
-          secondaryTvName: String,
-          secondaryTvModel: String,
-          cecEnabled: Boolean,
-          irEnabled: Boolean,
-        ) = Unit
-        override suspend fun deleteWaltonGroup(groupId: String) = Unit
+    val fakeDeviceRepo = createNoOpDeviceRepo()
+    val fakeSessionRepo =
+      object : RemoteSessionRepository {
+        override val activeDevice = MutableStateFlow<TvDevice?>(null)
+        override val activeConnection = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
+        override val lastCommandFeedback = MutableStateFlow<CommandResult?>(null)
+        override val imeInputState = MutableStateFlow(ImeInputState())
+        override val isUserDisconnected = MutableStateFlow(false)
+        override suspend fun connect(device: TvDevice) = ConnectionState.Connected(device, device.capabilities)
+        override suspend fun setReconnecting(device: TvDevice, attempt: Int, maxAttempts: Int) = Unit
+        override suspend fun disconnect() = Unit
+        override suspend fun sendCommand(command: RemoteCommand) = CommandResult.Success
+        override suspend fun sendText(text: String) = CommandResult.Success
+        override fun activeCapabilityMatrix() = emptyList<com.example.nexremote.domain.model.CapabilityStatus>()
+        override fun clearCommandFeedback() = Unit
       }
 
     val vm =
@@ -544,6 +542,7 @@ class DiscoveryAndDiagnosticsTest {
           ),
         deviceRepository = fakeDeviceRepo,
         manageSavedDevicesUseCase = ManageSavedDevicesUseCase(fakeDeviceRepo),
+        connectToDeviceUseCase = ConnectToDeviceUseCase(fakeSessionRepo, fakeDeviceRepo),
         driverRegistry = registry,
         capabilityProvider = capProvider,
         diagnosticProvider = diagProvider,
@@ -623,6 +622,28 @@ class DiscoveryAndDiagnosticsTest {
       }
     return DefaultConnectionCapabilityProvider(registry, cec, ir)
   }
+
+  private fun createNoOpDeviceRepo(): DeviceRepository =
+    object : DeviceRepository {
+      override fun observeSavedDevices(): Flow<List<TvDevice>> = flowOf(emptyList())
+      override fun observeWaltonGroups(): Flow<List<WaltonCompositeGroup>> = flowOf(emptyList())
+      override suspend fun getDeviceById(deviceId: String): TvDevice? = null
+      override suspend fun saveOrUpdateDevice(device: TvDevice) = Unit
+      override suspend fun renameDevice(deviceId: String, newName: String) = Unit
+      override suspend fun markPaired(deviceId: String, credentialRefId: String) = Unit
+      override suspend fun clearPairing(deviceId: String) = Unit
+      override suspend fun updateLastConnected(deviceId: String, timestampMs: Long) = Unit
+      override suspend fun deleteDevice(deviceId: String) = Unit
+      override suspend fun saveWaltonGroup(
+        name: String,
+        primaryBoxDeviceId: String,
+        secondaryTvName: String,
+        secondaryTvModel: String,
+        cecEnabled: Boolean,
+        irEnabled: Boolean,
+      ) = Unit
+      override suspend fun deleteWaltonGroup(groupId: String) = Unit
+    }
 
   private fun sampleDiagnosticReport(host: String) =
     ConnectionDiagnosticReport(

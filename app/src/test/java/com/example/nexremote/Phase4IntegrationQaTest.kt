@@ -327,6 +327,7 @@ class Phase4IntegrationQaTest {
 
       val homeVm =
         HomeViewModel(
+          context = context,
           networkMonitor = networkMonitor,
           discoveryRepository = fakeDiscoveryRepo,
           sessionRepository = fakeSessionRepo,
@@ -370,6 +371,7 @@ class Phase4IntegrationQaTest {
         }
       val devicesVm =
         DevicesViewModel(
+          context = context,
           networkMonitor = networkMonitor,
           manageSavedDevicesUseCase = ManageSavedDevicesUseCase(fakeDeviceRepo),
           connectToDeviceUseCase = ConnectToDeviceUseCase(fakeSessionRepo2, fakeDeviceRepo),

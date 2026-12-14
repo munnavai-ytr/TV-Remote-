@@ -69,50 +69,77 @@ class PairingViewModel @Inject constructor(
   @Volatile private var pairingCompleted = false
 
   init {
-    viewModelScope.launch {
-      pairingDriver?.pairingState?.collect { state ->
-        if (!pairingStartedForTarget) return@collect
-        val emittedDeviceId = state.deviceOrNull()?.id
-        if (emittedDeviceId != null && emittedDeviceId != targetDevice.id) return@collect
+    if (targetDevice.protocol == ProtocolType.ADB_NETWORK) {
+      connectAdbDirectly()
+    } else {
+      viewModelScope.launch {
+        pairingDriver?.pairingState?.collect { state ->
+          if (!pairingStartedForTarget) return@collect
+          val emittedDeviceId = state.deviceOrNull()?.id
+          if (emittedDeviceId != null && emittedDeviceId != targetDevice.id) return@collect
 
-        if (state != PairingState.Idle) {
-          _pairingState.value = state
-          if (state is PairingState.Connected && !autoConnectLaunched) {
-            pairingCompleted = true
-            autoConnectLaunched = true
-            deviceRepository.saveOrUpdateDevice(state.device)
-            state.device.credentialRefId?.let { ref ->
-              deviceRepository.markPaired(state.device.id, ref)
+          if (state != PairingState.Idle) {
+            _pairingState.value = state
+            if (state is PairingState.Connected && !autoConnectLaunched) {
+              pairingCompleted = true
+              autoConnectLaunched = true
+              deviceRepository.saveOrUpdateDevice(state.device)
+              state.device.credentialRefId?.let { ref ->
+                deviceRepository.markPaired(state.device.id, ref)
+              }
+              // Automatically connect to TLS control channel (port 6466) with pinned cert
+              connectToDeviceUseCase(state.device)
             }
-            // Automatically connect to TLS control channel (port 6466) with pinned cert
-            connectToDeviceUseCase(state.device)
           }
         }
       }
     }
   }
 
+  private fun connectAdbDirectly() {
+    autoConnectLaunched = true
+    pairingCompleted = false
+    viewModelScope.launch {
+      val adbDevice =
+        targetDevice.copy(
+          port = if (targetDevice.port > 0) targetDevice.port else 5555,
+          isPaired = true,
+        )
+      _pairingState.value = PairingState.Authenticating(adbDevice)
+      deviceRepository.saveOrUpdateDevice(adbDevice)
+      when (val result = connectToDeviceUseCase(adbDevice)) {
+        is ConnectionState.Connected -> {
+          pairingCompleted = true
+          _pairingState.value = PairingState.Connected(adbDevice)
+        }
+        is ConnectionState.Error -> {
+          _pairingState.value =
+            PairingState.Failed(
+              device = adbDevice,
+              reason = result.message,
+              recoverable = true,
+            )
+        }
+        else -> {
+          _pairingState.value =
+            PairingState.Failed(
+              device = adbDevice,
+              reason = "Could not establish ADB connection.",
+              recoverable = true,
+            )
+        }
+      }
+    }
+  }
+
   fun startPairing() {
+    if (targetDevice.protocol == ProtocolType.ADB_NETWORK) {
+      connectAdbDirectly()
+      return
+    }
     autoConnectLaunched = false
     pairingCompleted = false
     viewModelScope.launch {
-      if (targetDevice.protocol == ProtocolType.ADB_NETWORK) {
-        // ADB needs no pairing code: save as ready and connect directly.
-        _pairingState.value = PairingState.Authenticating(targetDevice)
-        val readyDevice = targetDevice.copy(isPaired = true)
-        deviceRepository.saveOrUpdateDevice(readyDevice)
-        val result = connectToDeviceUseCase(readyDevice)
-        _pairingState.value =
-          if (result is ConnectionState.Connected) {
-            PairingState.Connected(readyDevice)
-          } else {
-            PairingState.Failed(
-              readyDevice,
-              (result as? ConnectionState.Error)?.message ?: "Could not connect over ADB.",
-            )
-          }
-        return@launch
-      }
       val driver = pairingDriver
       if (driver == null) {
         _pairingState.value =

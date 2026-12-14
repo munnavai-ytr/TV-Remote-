@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.example.nexremote.core.common.NetworkInputValidator
 import com.example.nexremote.core.discovery.ConnectionCapabilityProvider
+import com.example.nexremote.core.discovery.ProtocolDetectionResult
 import com.example.nexremote.core.discovery.ProtocolDetector
 import com.example.nexremote.core.network.LocalNetworkAccessStatus
 import com.example.nexremote.core.network.LocalNetworkPermissionHelper
@@ -11,6 +12,10 @@ import com.example.nexremote.core.network.NetworkMonitor
 import com.example.nexremote.core.network.SubnetMatchStatus
 import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.EndpointCheckStatus
+import com.example.nexremote.domain.model.EndpointProbeRecord
+import com.example.nexremote.domain.model.ProtocolType
+import com.example.nexremote.drivers.AdbNetworkRemoteDriver
+import com.example.nexremote.drivers.AdbVerificationOutcome
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -56,6 +61,23 @@ class ConnectionDiagnosticEngine @Inject constructor(
 
     // Only execute network probes if Wi-Fi/LAN is present, permissions are granted, and host format is valid
     val shouldRunNetworkProbes = lanState.isLocalNetworkAvailable && permissionGranted && validHost
+
+    if (request.expectedProtocol == ProtocolType.ADB_NETWORK || request.controlPortOverride == AdbNetworkRemoteDriver.DEFAULT_ADB_PORT) {
+      return runAdbDiagnostics(
+        request = request,
+        cleanHost = cleanHost,
+        startMs = startMs,
+        timestampIso = timestampIso,
+        appVersion = appVersion,
+        lanState = lanState,
+        permissionGranted = permissionGranted,
+        permissionText = permissionText,
+        subnetMatch = subnetMatch,
+        validHost = validHost,
+        shouldRunNetworkProbes = shouldRunNetworkProbes,
+      )
+    }
+
     val detection =
       if (shouldRunNetworkProbes) {
         protocolDetector.detectProtocols(
@@ -498,7 +520,346 @@ class ConnectionDiagnosticEngine @Inject constructor(
             "Confirm the TV is powered on and connected to the same Wi-Fi router.",
             "If you used an older saved IP, update it to the TV's current IP address.",
           )
+
+      DiagnosticFailureCase.CASE_ADB_PORT_CLOSED ->
+        "Port 5555 is closed on $host. Network ADB is not enabled." to
+          listOf(
+            "Enable USB / Network Debugging in Developer Options on the TV Box.",
+            "Confirm the box listens on TCP port 5555, then re-run diagnostics.",
+          )
+
+      DiagnosticFailureCase.CASE_ADB_AUTH_REQUIRED ->
+        "TCP port 5555 is open on $host, but ADB authorization did not complete." to
+          listOf(
+            "Tap Allow (Always allow from this computer) on the TV with the box remote.",
+            "Re-run diagnostics after approving the prompt.",
+          )
     }
+
+  private suspend fun runAdbDiagnostics(
+    request: DiagnosticRequest,
+    cleanHost: String,
+    startMs: Long,
+    timestampIso: String,
+    appVersion: String,
+    lanState: com.example.nexremote.core.network.LanConnectivityState,
+    permissionGranted: Boolean,
+    permissionText: String,
+    subnetMatch: com.example.nexremote.core.network.SubnetMatchResult,
+    validHost: Boolean,
+    shouldRunNetworkProbes: Boolean,
+  ): DiagnosticRunBundle {
+    val adbPort = request.controlPortOverride?.takeIf { it > 0 } ?: AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
+    val adbOutcome: AdbVerificationOutcome? =
+      if (shouldRunNetworkProbes) {
+        AdbNetworkRemoteDriver.verifyAdb(context, cleanHost, adbPort)
+      } else {
+        null
+      }
+    val probeElapsedMs = System.currentTimeMillis() - startMs
+
+    val isCompatible = adbOutcome?.isSuccess == true
+    val failureCase =
+      when {
+        !permissionGranted -> DiagnosticFailureCase.CASE_A_PERMISSION_DENIED
+        !lanState.isLocalNetworkAvailable -> DiagnosticFailureCase.CASE_B_NO_WIFI_OR_LAN
+        isCompatible -> DiagnosticFailureCase.COMPATIBLE_READY
+        adbOutcome?.isPortClosed == true -> DiagnosticFailureCase.CASE_ADB_PORT_CLOSED
+        adbOutcome?.isAuthTimeout == true -> DiagnosticFailureCase.CASE_ADB_AUTH_REQUIRED
+        subnetMatch.status == SubnetMatchStatus.DIFFERENT_SUBNET ->
+          DiagnosticFailureCase.CASE_F_CROSS_SUBNET
+        else -> DiagnosticFailureCase.CASE_C_UNREACHABLE_OFFLINE
+      }
+
+    val networkTests =
+      listOf(
+        DiagnosticTestItem(
+          group = "Network",
+          name = "Local Network Permission",
+          status = if (permissionGranted) DiagnosticStepStatus.PASS else DiagnosticStepStatus.FAIL,
+          detail = permissionText,
+          timestampIso = timestampIso,
+        ),
+        DiagnosticTestItem(
+          group = "Network",
+          name = "Wi-Fi / LAN Interface",
+          status =
+            if (lanState.isLocalNetworkAvailable) DiagnosticStepStatus.PASS
+            else DiagnosticStepStatus.FAIL,
+          detail =
+            "${lanState.transportLabel} · Phone IP: ${lanState.localIpv4Address ?: "Unknown"} · Subnet: ${lanState.subnetCidr ?: "Unknown"}",
+          timestampIso = timestampIso,
+        ),
+        DiagnosticTestItem(
+          group = "Network",
+          name = "Subnet Comparison",
+          status =
+            when (subnetMatch.status) {
+              SubnetMatchStatus.SAME_SUBNET -> DiagnosticStepStatus.PASS
+              SubnetMatchStatus.DIFFERENT_SUBNET -> DiagnosticStepStatus.FAIL
+              SubnetMatchStatus.UNKNOWN -> DiagnosticStepStatus.UNKNOWN
+            },
+          detail = subnetMatch.detail,
+          timestampIso = timestampIso,
+        ),
+      )
+
+    val tcpProbeStatus =
+      when {
+        adbOutcome == null -> EndpointCheckStatus.NOT_TESTED
+        adbOutcome.tcpReachable -> EndpointCheckStatus.OPEN_TCP_ONLY
+        adbOutcome.isPortClosed -> EndpointCheckStatus.CONNECTION_REFUSED
+        else -> EndpointCheckStatus.TIMED_OUT
+      }
+    val tcpProbe =
+      EndpointProbeRecord(
+        port = adbPort,
+        label = "ADB TCP Port ($adbPort)",
+        status = tcpProbeStatus,
+        latencyMs = adbOutcome?.tcpLatencyMs,
+        detail =
+          when {
+            adbOutcome == null ->
+              if (!validHost) "Invalid target host '$cleanHost'"
+              else "Skipped because local network or permission check failed"
+            adbOutcome.tcpReachable -> "TCP connection to $cleanHost:$adbPort succeeded"
+            else ->
+              listOfNotNull(adbOutcome.friendlyMessage, adbOutcome.rawException).joinToString(" · ")
+          },
+      )
+
+    val handshakeProbeStatus =
+      when {
+        adbOutcome == null || !adbOutcome.tcpReachable -> EndpointCheckStatus.NOT_TESTED
+        adbOutcome.isSuccess -> EndpointCheckStatus.OPEN_TCP_ONLY
+        adbOutcome.isAuthTimeout -> EndpointCheckStatus.TIMED_OUT
+        else -> EndpointCheckStatus.UNREACHABLE
+      }
+    val handshakeProbe =
+      EndpointProbeRecord(
+        port = adbPort,
+        label = "ADB RSA Handshake & echo ok ($adbPort)",
+        status = handshakeProbeStatus,
+        latencyMs = adbOutcome?.handshakeLatencyMs,
+        detail =
+          when {
+            adbOutcome == null -> "Not run"
+            !adbOutcome.tcpReachable -> "Skipped because TCP port $adbPort is not reachable"
+            adbOutcome.isSuccess -> "ADB RSA handshake and shell 'echo ok' succeeded"
+            else ->
+              listOfNotNull(adbOutcome.friendlyMessage, adbOutcome.rawException).joinToString(" · ")
+          },
+      )
+
+    val endpointProbes = listOf(tcpProbe, handshakeProbe)
+    val protocolTests =
+      if (adbOutcome == null) {
+        listOf(
+          DiagnosticTestItem(
+            group = "Protocol",
+            name = "ADB Port $adbPort & Handshake",
+            status = DiagnosticStepStatus.NOT_RUN,
+            detail = tcpProbe.detail,
+            timestampIso = timestampIso,
+          )
+        )
+      } else {
+        listOf(
+          DiagnosticTestItem(
+            group = "Protocol",
+            name = "ADB TCP Port ($adbPort)",
+            status =
+              if (adbOutcome.tcpReachable) DiagnosticStepStatus.PASS
+              else DiagnosticStepStatus.FAIL,
+            detail = tcpProbe.detail,
+            responseTimeMs = adbOutcome.tcpLatencyMs,
+            errorCode = if (adbOutcome.tcpReachable) null else adbOutcome.exceptionClass,
+            timestampIso = timestampIso,
+          ),
+          DiagnosticTestItem(
+            group = "Protocol",
+            name = "ADB RSA Handshake & Shell (echo ok)",
+            status =
+              when {
+                !adbOutcome.tcpReachable -> DiagnosticStepStatus.NOT_RUN
+                adbOutcome.isSuccess -> DiagnosticStepStatus.PASS
+                else -> DiagnosticStepStatus.FAIL
+              },
+            detail = handshakeProbe.detail,
+            responseTimeMs = adbOutcome.handshakeLatencyMs,
+            errorCode = if (adbOutcome.isSuccess) null else adbOutcome.exceptionClass,
+            timestampIso = timestampIso,
+          ),
+        )
+      }
+
+    val traceSteps =
+      listOf(
+        DiagnosticTraceStep(
+          order = 1,
+          stepName = "Wi-Fi / LAN Active",
+          status =
+            if (lanState.isLocalNetworkAvailable) DiagnosticStepStatus.PASS
+            else DiagnosticStepStatus.FAIL,
+          detail =
+            if (lanState.isLocalNetworkAvailable) "Local Wi-Fi or Ethernet interface is up"
+            else "No active Wi-Fi or LAN connection",
+        ),
+        DiagnosticTraceStep(
+          order = 2,
+          stepName = "Local Network Permission",
+          status = if (permissionGranted) DiagnosticStepStatus.PASS else DiagnosticStepStatus.FAIL,
+          detail = permissionText,
+        ),
+        DiagnosticTraceStep(
+          order = 3,
+          stepName = "IP / Subnet Validation",
+          status =
+            when {
+              !validHost -> DiagnosticStepStatus.FAIL
+              subnetMatch.status == SubnetMatchStatus.SAME_SUBNET -> DiagnosticStepStatus.PASS
+              subnetMatch.status == SubnetMatchStatus.DIFFERENT_SUBNET -> DiagnosticStepStatus.FAIL
+              else -> DiagnosticStepStatus.UNKNOWN
+            },
+          detail = if (!validHost) "Invalid host format '$cleanHost'" else subnetMatch.detail,
+        ),
+        DiagnosticTraceStep(
+          order = 4,
+          stepName = "ADB TCP Port ($adbPort) Reachability",
+          status =
+            when {
+              adbOutcome == null -> DiagnosticStepStatus.NOT_RUN
+              adbOutcome.tcpReachable -> DiagnosticStepStatus.PASS
+              else -> DiagnosticStepStatus.FAIL
+            },
+          detail = tcpProbe.detail,
+          latencyMs = adbOutcome?.tcpLatencyMs,
+        ),
+        DiagnosticTraceStep(
+          order = 5,
+          stepName = "ADB RSA Key Handshake & echo ok",
+          status =
+            when {
+              adbOutcome == null || !adbOutcome.tcpReachable -> DiagnosticStepStatus.NOT_RUN
+              adbOutcome.isSuccess -> DiagnosticStepStatus.PASS
+              else -> DiagnosticStepStatus.FAIL
+            },
+          detail = handshakeProbe.detail,
+          latencyMs = adbOutcome?.handshakeLatencyMs,
+        ),
+      )
+
+    val (plainSummary, suggestedActions) =
+      if (isCompatible) {
+        "ADB-over-network verified on $cleanHost:$adbPort (RSA handshake and shell 'echo ok' succeeded)." to
+          listOf("Device is ready for direct connection without PIN pairing.")
+      } else {
+        buildPlainAdvice(
+          failureCase = failureCase,
+          host = cleanHost,
+          phoneIp = lanState.localIpv4Address,
+          phoneCidr = lanState.subnetCidr,
+          detection = null,
+          permissionText = permissionText,
+        )
+      }
+
+    val deviceInfo =
+      DiagnosticDeviceInfo(
+        deviceName = request.targetName?.takeIf { it.isNotBlank() } ?: "Android TV Box ($cleanHost)",
+        manufacturer = request.knownManufacturer ?: "Unknown",
+        model = request.knownModel ?: "Unknown",
+        osLabel = request.knownOsLabel ?: "Unknown",
+        ipAddress = cleanHost.ifBlank { "Not Entered" },
+        controlPort = adbPort,
+        pairingPort = null,
+        protocolExpected = ProtocolType.ADB_NETWORK.displayName,
+        protocolDetected =
+          when {
+            adbOutcome?.isSuccess == true -> "ADB-over-network ($adbPort)"
+            adbOutcome?.tcpReachable == true -> "ADB TCP ($adbPort) — Auth pending/failed"
+            else -> "None verified"
+          },
+        discoveryMethods =
+          request.discoveryMethodsUsed.ifEmpty { setOf("Manual ADB Target") }.toList(),
+        macAddress = request.knownMacAddress ?: "Unavailable (Android privacy restricted)",
+      )
+
+    val safeError =
+      SafeErrorDetails(
+        exceptionClass =
+          when {
+            isCompatible -> null
+            !permissionGranted -> "SecurityException"
+            else -> adbOutcome?.exceptionClass
+          },
+        safeMessage =
+          when {
+            isCompatible -> "ADB TCP and RSA shell 'echo ok' verified"
+            adbOutcome != null ->
+              listOfNotNull(adbOutcome.friendlyMessage, adbOutcome.rawException).joinToString(" | ")
+            else -> plainSummary
+          },
+        protocolStage =
+          when {
+            !permissionGranted -> "Permission Check"
+            !lanState.isLocalNetworkAvailable -> "Wi-Fi / LAN Verification"
+            isCompatible -> "ADB Handshake Complete (${probeElapsedMs}ms)"
+            else -> "ADB Port $adbPort / Handshake (${probeElapsedMs}ms)"
+          },
+        endpointPort = if (isCompatible) null else adbPort,
+        appVersion = appVersion,
+        androidApiLevel = Build.VERSION.SDK_INT,
+      )
+
+    val report =
+      ConnectionDiagnosticReport(
+        reportId = "diag_${UUID.randomUUID().toString().take(8)}",
+        generatedAtIso = timestampIso,
+        failureCase = failureCase,
+        isCompatible = isCompatible,
+        plainSummary = plainSummary,
+        suggestedActions = suggestedActions,
+        phoneWifiConnected = lanState.isLocalNetworkAvailable,
+        phoneIp = lanState.localIpv4Address,
+        phoneSubnetCidr = lanState.subnetCidr,
+        permissionStatus = permissionText,
+        deviceInfo = deviceInfo,
+        networkTests = networkTests,
+        protocolTests = protocolTests,
+        endpointProbes = endpointProbes,
+        traceSteps = traceSteps,
+        errorDetails = safeError,
+      )
+
+    val adbDetection =
+      ProtocolDetectionResult(
+        host = cleanHost,
+        isReachable = adbOutcome?.tcpReachable == true,
+        androidTvV2Ready = false,
+        samsungTizenReady = false,
+        pairingPort6467Reachable = false,
+        controlPort6466Reachable = false,
+        samsungPort8001Open = false,
+        samsungPort8002TlsOpen = false,
+        samsungStandbyDetected = false,
+        detectedProtocolName = if (isCompatible) "ADB-over-network" else null,
+        recommendedProtocol = ProtocolType.ADB_NETWORK,
+        recommendedPort = adbPort,
+        alternateServices = emptyList(),
+        testedEndpoints = endpointProbes,
+        summary = plainSummary,
+      )
+
+    val matrix =
+      capabilityProvider.buildCompatibilityMatrix(
+        discovered = null,
+        detection = adbDetection,
+        isPaired = isCompatible,
+      )
+
+    return DiagnosticRunBundle(report = report, compatibilityMatrix = matrix)
+  }
 
   private fun readAppVersion(): String =
     runCatching {

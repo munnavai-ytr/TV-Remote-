@@ -57,8 +57,11 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
         discovered?.compatibilityStatus == CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN ||
         (discovered?.compatibilityStatus == CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED &&
           protocol == ProtocolType.SAMSUNG_TIZEN_WS)
+    val adbReady =
+      protocol == ProtocolType.ADB_NETWORK &&
+        (detection?.detectedProtocolName == "ADB-over-network" || (!hasLiveDetection && isPaired))
 
-    val protocolVerified = atvReady || samsungReady
+    val protocolVerified = atvReady || samsungReady || adbReady
     val discoveryEvidence =
       discovered?.discoveryMethods?.takeIf { it.isNotEmpty() }?.joinToString { it.label }
 
@@ -101,6 +104,7 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
 
     val pairingState =
       when {
+        adbReady -> CapabilitySupportState.SUPPORTED
         atvReady && detection?.pairingPort6467Reachable == true -> CapabilitySupportState.SUPPORTED
         atvReady && detection?.pairingPort6467Reachable == false -> CapabilitySupportState.UNSUPPORTED
         samsungReady -> CapabilitySupportState.SUPPORTED
@@ -111,6 +115,7 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
 
     val authState =
       when {
+        adbReady -> CapabilitySupportState.SUPPORTED
         isPaired -> CapabilitySupportState.SUPPORTED
         protocolVerified -> CapabilitySupportState.SUPPORTED
         hasLiveDetection && !protocolVerified -> CapabilitySupportState.UNSUPPORTED
@@ -172,12 +177,16 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
           state = pairingState,
           evidence =
             when {
+              adbReady ->
+                "No PIN pairing required — uses persistent RSA USB debugging authorization on port ${detection?.recommendedPort ?: 5555}"
               atvReady && detection?.pairingPort6467Reachable == true ->
                 "Port 6467 TLS pairing endpoint verified (6-char hex PIN on TV screen)"
               samsungReady ->
                 "On-screen TV Allow prompt supported over WebSocket (/api/v2/)"
               detection?.samsungStandbyDetected == true ->
                 "TV is in standby; wake TV first"
+              protocol == ProtocolType.ADB_NETWORK ->
+                "No PIN pairing required — verify TCP port 5555 and Allow USB debugging on TV"
               pairingState == CapabilitySupportState.UNSUPPORTED ->
                 "No verified pairing service available"
               else -> "Requires protocol verification"
@@ -188,6 +197,7 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
           state = authState,
           evidence =
             when {
+              adbReady -> "Persistent RSA keypair stored in app-private storage (adbkey)"
               isPaired -> "Keystore-encrypted pairing credentials stored"
               protocolVerified -> "Certificate / token authentication ready upon pairing"
               authState == CapabilitySupportState.UNSUPPORTED ->
@@ -266,6 +276,7 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
 
     val supportedProtocols =
       buildList {
+        if (adbReady) add("ADB-over-network (${detection?.recommendedPort ?: 5555})")
         if (atvReady) add("Android TV Remote Protocol v2 (6467 / 6466)")
         if (samsungReady) add("Samsung Tizen WebSocket (${detection?.recommendedPort ?: 8002})")
         detection?.alternateServices?.forEach { add("Detected non-remote: $it") }
@@ -273,6 +284,10 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
 
     val pairingInstructions =
       when {
+        adbReady ->
+          "No PIN pairing required. Tap Connect to open the Remote directly."
+        protocol == ProtocolType.ADB_NETWORK ->
+          "Ensure Network ADB is enabled on port 5555 and tap Allow USB debugging on the TV if prompted."
         atvReady ->
           "Tap Pair / Connect, read the 6-character hex PIN shown on your TV or Box screen, and enter it inside NEXREMOTE."
         samsungReady ->
@@ -300,6 +315,7 @@ class DefaultConnectionCapabilityProvider @Inject constructor(
 
     val overallLabel =
       when {
+        adbReady -> "ADB Wi-Fi Ready"
         isPaired && protocolVerified -> "Paired & Ready"
         protocolVerified -> "Compatible — Pairing Required"
         detection?.samsungStandbyDetected == true -> "Partially Compatible (Standby)"

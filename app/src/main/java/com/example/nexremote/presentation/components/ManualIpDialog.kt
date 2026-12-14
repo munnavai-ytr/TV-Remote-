@@ -80,6 +80,7 @@ data class ManualVerificationOutcome(
   val plainExplanation: String,
   val suggestedFix: String? = null,
   val errorMessage: String? = null,
+  val rawExceptionInfo: String? = null,
 )
 
 @Composable
@@ -92,6 +93,8 @@ fun ManualIpDialog(
   )? = null,
   onOpenDiagnostics: ((host: String, name: String?) -> Unit)? = null,
   lanState: LanConnectivityState? = null,
+  onConfirmOutcome: ((ManualVerificationOutcome) -> Unit)? = null,
+  onOpenDiagnosticsWithMode: ((host: String, name: String?, protocol: ProtocolType?, port: Int?) -> Unit)? = null,
 ) {
   var name by remember { mutableStateOf("") }
   var ipHost by remember { mutableStateOf("") }
@@ -257,12 +260,20 @@ fun ManualIpDialog(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(
+               Text(
                 text = errorText!!,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.testTag("manual_ip_error_text"),
               )
+              verificationOutcome?.rawExceptionInfo?.let { raw ->
+                Text(
+                  text = raw,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.9f),
+                  modifier = Modifier.testTag("manual_ip_raw_error_text"),
+                )
+              }
               verificationOutcome?.suggestedFix?.let { fix ->
                 Text(
                   text = fix,
@@ -290,9 +301,25 @@ fun ManualIpDialog(
                   Text("Clear Error")
                 }
               }
-              if (onOpenDiagnostics != null && ipHost.isNotBlank()) {
+              if ((onOpenDiagnostics != null || onOpenDiagnosticsWithMode != null) && ipHost.isNotBlank()) {
                 OutlinedButton(
-                  onClick = { onOpenDiagnostics(ipHost.trim(), name.trim().ifBlank { null }) },
+                  onClick = {
+                    val hostTrimmed = ipHost.trim()
+                    val nameTrimmed = name.trim().ifBlank { null }
+                    if (onOpenDiagnosticsWithMode != null) {
+                      val isAdbMode =
+                        selectedMode == ManualTargetMode.ADB_WIFI ||
+                          optionalPortText.trim().toIntOrNull() == 5555 ||
+                          verificationOutcome?.resolvedProtocol == ProtocolType.ADB_NETWORK
+                      val proto =
+                        if (isAdbMode) ProtocolType.ADB_NETWORK
+                        else verificationOutcome?.resolvedProtocol
+                      val port = optionalPortText.trim().toIntOrNull() ?: verificationOutcome?.resolvedPort
+                      onOpenDiagnosticsWithMode(hostTrimmed, nameTrimmed, proto, port)
+                    } else {
+                      onOpenDiagnostics?.invoke(hostTrimmed, nameTrimmed)
+                    }
+                  },
                   border = BorderStroke(1.dp, HairlineBorder),
                   modifier = Modifier.fillMaxWidth().testTag("manual_ip_diagnostics_button"),
                 ) {
@@ -336,17 +363,21 @@ fun ManualIpDialog(
               )
               Button(
                 onClick = {
-                  onConfirm(
-                    ok.resolvedName,
-                    ok.resolvedHost,
-                    ok.resolvedPort,
-                    ok.resolvedBrand,
-                    ok.resolvedType,
-                  )
+                  if (onConfirmOutcome != null) {
+                    onConfirmOutcome(ok)
+                  } else {
+                    onConfirm(
+                      ok.resolvedName,
+                      ok.resolvedHost,
+                      ok.resolvedPort,
+                      ok.resolvedBrand,
+                      ok.resolvedType,
+                    )
+                  }
                 },
                 modifier = Modifier.fillMaxWidth().testTag("manual_ip_connect_verified_button"),
               ) {
-                Text(if (ok.resolvedProtocol == ProtocolType.ADB_NETWORK) "Save & Connect" else "Save & Pair")
+                Text(if (ok.resolvedProtocol == ProtocolType.ADB_NETWORK || ok.resolvedPort == 5555) "Save & Connect" else "Save & Pair")
               }
             }
           }
@@ -449,9 +480,9 @@ fun ManualIpDialog(
                 when (selectedMode) {
                   ManualTargetMode.AUTO_DETECT ->
                     "Auto-detecting Android TV Remote v2 (6467/6466) & Samsung Tizen..."
-                  ManualTargetMode.SAMSUNG_TV -> "Verifying Samsung Tizen Smart TV (/api/v2/)..."
                   ManualTargetMode.ADB_WIFI ->
-                    "Connecting over ADB (5555)... If the TV shows \"Allow USB debugging?\", press Allow (tick Always allow)."
+                    "Verifying ADB (Wi-Fi) on port 5555 — tap Allow on TV if prompted..."
+                  ManualTargetMode.SAMSUNG_TV -> "Verifying Samsung Tizen Smart TV (/api/v2/)..."
                   else -> "Verifying Android TV Remote Protocol v2 (6467/6466)..."
                 },
               style = MaterialTheme.typography.bodySmall,
@@ -463,15 +494,20 @@ fun ManualIpDialog(
     },
     confirmButton = {
       if (verificationOutcome?.isCompatible == true) {
+        val ok = verificationOutcome!!
+        val isAdb = ok.resolvedProtocol == ProtocolType.ADB_NETWORK || ok.resolvedPort == 5555
         TextButton(
           enabled = !isProbing,
           onClick = {
-            val ok = verificationOutcome!!
-            onConfirm(ok.resolvedName, ok.resolvedHost, ok.resolvedPort, ok.resolvedBrand, ok.resolvedType)
+            if (onConfirmOutcome != null) {
+              onConfirmOutcome(ok)
+            } else {
+              onConfirm(ok.resolvedName, ok.resolvedHost, ok.resolvedPort, ok.resolvedBrand, ok.resolvedType)
+            }
           },
           modifier = Modifier.testTag("manual_ip_save_button"),
         ) {
-          Text("Save & Continue")
+          Text(if (isAdb) "Save & Connect" else "Save & Continue")
         }
       } else {
         TextButton(

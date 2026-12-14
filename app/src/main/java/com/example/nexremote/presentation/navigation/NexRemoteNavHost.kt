@@ -38,6 +38,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.presentation.screens.details.DeviceDetailScreen
 import com.example.nexremote.presentation.screens.devices.DevicesScreen
@@ -111,6 +112,10 @@ fun NexRemoteRootScaffold(
   }
 
   fun navigateToPairing(device: TvDevice) {
+    if (device.protocol == ProtocolType.ADB_NETWORK) {
+      navigateTopLevel(NexRemoteRoute.Remote)
+      return
+    }
     navController.navigate(
       NexRemoteRoute.Pairing(
         deviceId = device.id,
@@ -124,12 +129,18 @@ fun NexRemoteRootScaffold(
     )
   }
 
-  fun navigateToDiagnostics(host: String? = null, name: String? = null, deviceId: String? = null) {
+  fun navigateToDiagnostics(
+    host: String? = null,
+    name: String? = null,
+    deviceId: String? = null,
+    protocol: ProtocolType? = null,
+  ) {
     navController.navigate(
       NexRemoteRoute.Diagnostics(
         hostAddress = host,
         deviceName = name,
         deviceId = deviceId,
+        protocol = protocol?.name,
       )
     )
   }
@@ -219,6 +230,10 @@ fun NexRemoteRootScaffold(
               onOpenDiagnostics = { host, name ->
                 navigateToDiagnostics(host = host, name = name)
               },
+              onNavigateToRemote = { navigateTopLevel(NexRemoteRoute.Remote) },
+              onOpenDiagnosticsWithProtocol = { host, name, protocol ->
+                navigateToDiagnostics(host = host, name = name, protocol = protocol)
+              },
             )
           }
 
@@ -244,6 +259,10 @@ fun NexRemoteRootScaffold(
               onOpenDiagnostics = { host, name, id ->
                 navigateToDiagnostics(host = host, name = name, deviceId = id)
               },
+              onNavigateToRemote = { navigateTopLevel(NexRemoteRoute.Remote) },
+              onOpenDiagnosticsWithProtocol = { host, name, id, protocol ->
+                navigateToDiagnostics(host = host, name = name, deviceId = id, protocol = protocol)
+              },
             )
           }
 
@@ -264,6 +283,10 @@ fun NexRemoteRootScaffold(
               onOpenDiagnostics = { host, name ->
                 navigateToDiagnostics(host = host, name = name)
               },
+              onNavigateToRemote = { navigateTopLevel(NexRemoteRoute.Remote) },
+              onOpenDiagnosticsWithProtocol = { host, name, protocol ->
+                navigateToDiagnostics(host = host, name = name, protocol = protocol)
+              },
             )
           }
 
@@ -273,6 +296,10 @@ fun NexRemoteRootScaffold(
               onPairDevice = { device -> navigateToPairing(device) },
               onOpenDiagnostics = { host, name, id ->
                 navigateToDiagnostics(host = host, name = name, deviceId = id)
+              },
+              onNavigateToRemote = { navigateTopLevel(NexRemoteRoute.Remote) },
+              onOpenDiagnosticsWithProtocol = { host, name, id, protocol ->
+                navigateToDiagnostics(host = host, name = name, deviceId = id, protocol = protocol)
               },
             )
           }

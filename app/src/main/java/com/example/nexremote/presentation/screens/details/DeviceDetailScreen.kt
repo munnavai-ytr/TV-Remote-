@@ -41,6 +41,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexremote.domain.model.CapabilitySupportState
 import com.example.nexremote.domain.model.EndpointCheckStatus
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.presentation.components.HairlineSurfaceCard
 import com.example.nexremote.presentation.components.NexRemoteTopBar
@@ -58,6 +59,10 @@ fun DeviceDetailScreen(
   onBackClick: () -> Unit,
   onPairDevice: (TvDevice) -> Unit,
   onOpenDiagnostics: (host: String?, name: String?, deviceId: String?) -> Unit,
+  onNavigateToRemote: () -> Unit = {},
+  onOpenDiagnosticsWithProtocol: (host: String?, name: String?, deviceId: String?, protocol: ProtocolType?) -> Unit = { h, n, id, _ ->
+    onOpenDiagnostics(h, n, id)
+  },
   modifier: Modifier = Modifier,
   viewModel: DeviceDetailViewModel = hiltViewModel(),
 ) {
@@ -128,17 +133,30 @@ fun DeviceDetailScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(NexSpacing.sm),
           ) {
+            val isAdbDevice =
+              state.savedDevice?.protocol == ProtocolType.ADB_NETWORK ||
+                state.discoveredDevice?.protocolHint == ProtocolType.ADB_NETWORK
             Button(
               onClick = {
                 val target = viewModel.buildOrSaveTargetDevice()
-                onPairDevice(target)
+                if (target.protocol == ProtocolType.ADB_NETWORK) {
+                  viewModel.connectDirectDevice(target, onNavigateToRemote)
+                } else {
+                  onPairDevice(target)
+                }
               },
               enabled = state.hostAddress.isNotBlank(),
               modifier = Modifier.weight(1f).testTag("device_detail_connect_button"),
             ) {
               Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text(if (state.savedDevice?.isPaired == true) "Reconnect / Pair" else "Pair & Connect")
+              Text(
+                when {
+                  isAdbDevice -> "Connect"
+                  state.savedDevice?.isPaired == true -> "Reconnect / Pair"
+                  else -> "Pair & Connect"
+                }
+              )
             }
             OutlinedButton(
               onClick = { viewModel.runCompatibilityCheck() },
@@ -281,7 +299,13 @@ fun DeviceDetailScreen(
       item {
         OutlinedButton(
           onClick = {
-            onOpenDiagnostics(state.hostAddress.ifBlank { null }, state.deviceName, state.deviceId)
+            val proto = state.savedDevice?.protocol ?: state.discoveredDevice?.protocolHint
+            onOpenDiagnosticsWithProtocol(
+              state.hostAddress.ifBlank { null },
+              state.deviceName,
+              state.deviceId,
+              proto,
+            )
           },
           border = BorderStroke(1.dp, HairlineBorder),
           modifier = Modifier.fillMaxWidth().testTag("device_detail_diagnostics_button"),

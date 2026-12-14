@@ -3,6 +3,7 @@ package com.example.nexremote.core.diagnostics
 import com.example.nexremote.domain.model.DeviceCompatibilityMatrix
 import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.EndpointProbeRecord
+import com.example.nexremote.domain.model.ProtocolType
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -27,6 +28,8 @@ enum class DiagnosticFailureCase(val code: String, val title: String) {
   CASE_F_CROSS_SUBNET("CASE_F", "Different Subnet / VLAN / Client Isolation"),
   CASE_G_MULTICAST_BLOCKED("CASE_G", "Broadcast / mDNS Blocked on Router or AP"),
   CASE_H_DEVICE_IN_STANDBY("CASE_H", "TV in Standby / Deep Sleep Mode"),
+  CASE_ADB_PORT_CLOSED("ADB_CLOSED", "ADB Port 5555 Closed on Box"),
+  CASE_ADB_AUTH_REQUIRED("ADB_AUTH", "ADB USB Debugging Authorization Required"),
 }
 
 @Serializable
@@ -109,6 +112,7 @@ data class DiagnosticRequest(
   val knownOsLabel: String? = null,
   val knownMacAddress: String? = null,
   val deviceId: String? = null,
+  val expectedProtocol: ProtocolType? = null,
 )
 
 data class DiagnosticRunBundle(

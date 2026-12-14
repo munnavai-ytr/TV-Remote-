@@ -1,5 +1,6 @@
 package com.example.nexremote.presentation.screens.devices
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
@@ -21,6 +22,7 @@ import com.example.nexremote.domain.model.WaltonCompositeGroup
 import com.example.nexremote.domain.repository.RemoteSessionRepository
 import com.example.nexremote.domain.usecase.ConnectToDeviceUseCase
 import com.example.nexremote.domain.usecase.ManageSavedDevicesUseCase
+import com.example.nexremote.drivers.AdbNetworkRemoteDriver
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
 import com.example.nexremote.drivers.samsung.SamsungProbeOutcome
@@ -32,6 +34,7 @@ import com.example.nexremote.drivers.walton.IrPulseEncoder
 import com.example.nexremote.presentation.components.ManualTargetMode
 import com.example.nexremote.presentation.components.ManualVerificationOutcome
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +58,7 @@ data class DevicesUiState(
 
 @HiltViewModel
 class DevicesViewModel @Inject constructor(
+  @ApplicationContext private val context: Context,
   networkMonitor: NetworkMonitor,
   private val manageSavedDevicesUseCase: ManageSavedDevicesUseCase,
   private val connectToDeviceUseCase: ConnectToDeviceUseCase,
@@ -149,17 +153,41 @@ class DevicesViewModel @Inject constructor(
     val cleanHost = host.trim()
     val isAdbWifi = mode == ManualTargetMode.ADB_WIFI || portOverride == 5555
     if (isAdbWifi) {
-      return ManualVerificationOutcome(
-        isCompatible = true,
-        resolvedHost = cleanHost,
-        resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
-        resolvedPort = 5555,
-        resolvedBrand = DeviceBrand.ANDROID_BOX,
-        resolvedType = DeviceType.ANDROID_TV_BOX,
-        resolvedProtocol = ProtocolType.ADB_NETWORK,
-        detectedProtocolSummary = "ADB-over-network (5555)",
-        plainExplanation = "ADB Wi-Fi protocol selected on port 5555.",
-      )
+      val port = portOverride ?: AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, cleanHost, port)
+      if (outcome.isSuccess) {
+        return ManualVerificationOutcome(
+          isCompatible = true,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+        )
+      } else {
+        return ManualVerificationOutcome(
+          isCompatible = false,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+          suggestedFix =
+            when {
+              outcome.isPortClosed -> "Turn on USB / Network Debugging in Developer Options on the box."
+              outcome.isAuthTimeout -> "Watch the TV screen for the 'Allow USB debugging?' dialog and select Always allow."
+              else -> "Verify both devices are on the same Wi-Fi network and confirm the box IP."
+            },
+          errorMessage = outcome.friendlyMessage,
+          rawExceptionInfo = outcome.rawException,
+        )
+      }
     }
 
     val bundle =
@@ -207,7 +235,10 @@ class DevicesViewModel @Inject constructor(
   }
 
   suspend fun verifyManualEndpoint(host: String, port: Int, type: DeviceType): String? {
-    if (port == 5555) return null
+    if (port == 5555) {
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, host, port)
+      return if (outcome.isSuccess) null else outcome.friendlyMessage
+    }
     if (type == DeviceType.SAMSUNG_SMART_TV) {
       return when (val outcome = samsungProbe.probeHost(host, port)) {
         is SamsungProbeOutcome.Compatible -> null
@@ -235,9 +266,14 @@ class DevicesViewModel @Inject constructor(
     port: Int,
     brand: DeviceBrand,
     type: DeviceType,
+    protocolOverride: ProtocolType? = null,
+    onConnected: (() -> Unit)? = null,
   ) {
     viewModelScope.launch {
-      val protocol = if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+      val protocol =
+        protocolOverride
+          ?: if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+      val isAdb = protocol == ProtocolType.ADB_NETWORK || port == 5555
       val device =
         TvDevice(
           id = "dev_${UUID.randomUUID()}",
@@ -248,10 +284,25 @@ class DevicesViewModel @Inject constructor(
           port = port,
           protocol = protocol,
           lastConnectedEpochMs = null,
-          isPaired = false,
+          isPaired = isAdb,
           capabilities = driverRegistry.driverForProtocol(protocol).supportedCapabilities,
         )
       manageSavedDevicesUseCase.saveDevice(device)
+      if (isAdb) {
+        val result = connectToDeviceUseCase(device)
+        if (result is ConnectionState.Connected) {
+          onConnected?.invoke()
+        }
+      }
+    }
+  }
+
+  fun connectDirectDevice(device: TvDevice, onConnected: () -> Unit) {
+    viewModelScope.launch {
+      val result = connectToDeviceUseCase(device)
+      if (result is ConnectionState.Connected) {
+        onConnected()
+      }
     }
   }
 

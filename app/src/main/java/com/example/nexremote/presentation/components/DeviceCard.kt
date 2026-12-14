@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.nexremote.domain.model.DeviceType
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.presentation.theme.EmeraldOnline
 import com.example.nexremote.presentation.theme.HairlineBorder
@@ -130,13 +131,15 @@ fun DeviceCard(
             )
           }
           DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-            DropdownMenuItem(
-              text = { Text("Pair / Authenticate") },
-              onClick = {
-                menuExpanded = false
-                onPairClick()
-              },
-            )
+            if (device.protocol != ProtocolType.ADB_NETWORK) {
+              DropdownMenuItem(
+                text = { Text("Pair / Authenticate") },
+                onClick = {
+                  menuExpanded = false
+                  onPairClick()
+                },
+              )
+            }
             if (onDetailsClick != null) {
               DropdownMenuItem(
                 text = { Text("Device Details") },
@@ -193,12 +196,14 @@ fun DeviceCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
+            val isAdbDevice = device.protocol == ProtocolType.ADB_NETWORK
+            val isReadyToConnect = device.isPaired || isConnected || isAdbDevice
             Surface(
               shape = CircleShape,
               color =
                 when {
                   isConnected -> EmeraldOnline
-                  device.isPaired -> MaterialTheme.colorScheme.primary
+                  device.isPaired || isAdbDevice -> MaterialTheme.colorScheme.primary
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
               modifier = Modifier.size(7.dp),
@@ -208,6 +213,7 @@ fun DeviceCard(
               text =
                 when {
                   isConnected -> "Connected"
+                  isAdbDevice -> "ADB Wi-Fi · Ready"
                   device.isPaired -> "Paired · Ready"
                   else -> "Disconnected · Needs Pairing"
                 },
@@ -219,7 +225,7 @@ fun DeviceCard(
           }
         }
 
-        if (device.isPaired || isConnected) {
+        if (device.isPaired || isConnected || device.protocol == ProtocolType.ADB_NETWORK) {
           FilledTonalButton(
             onClick = onPrimaryAction,
             modifier = Modifier.testTag("device_connect_button_${device.id}"),

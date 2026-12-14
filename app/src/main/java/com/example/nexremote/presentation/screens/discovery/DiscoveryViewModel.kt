@@ -1,5 +1,6 @@
 package com.example.nexremote.presentation.screens.discovery
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
@@ -11,6 +12,7 @@ import com.example.nexremote.core.network.LocalNetworkPermissionHelper
 import com.example.nexremote.core.network.NetworkMonitor
 import com.example.nexremote.domain.driver.TvDriverRegistry
 import com.example.nexremote.domain.model.CompatibilityStatus
+import com.example.nexremote.domain.model.ConnectionState
 import com.example.nexremote.domain.model.DeviceBrand
 import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.DiscoveredDevice
@@ -19,8 +21,10 @@ import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.repository.DiscoveryRepository
 import com.example.nexremote.domain.repository.DiscoveryStatus
+import com.example.nexremote.domain.usecase.ConnectToDeviceUseCase
 import com.example.nexremote.domain.usecase.DiscoverDevicesUseCase
 import com.example.nexremote.domain.usecase.ManageSavedDevicesUseCase
+import com.example.nexremote.drivers.AdbNetworkRemoteDriver
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
 import com.example.nexremote.drivers.samsung.SamsungProbeOutcome
@@ -28,6 +32,7 @@ import com.example.nexremote.drivers.samsung.SamsungTizenDeviceProbe
 import com.example.nexremote.presentation.components.ManualTargetMode
 import com.example.nexremote.presentation.components.ManualVerificationOutcome
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -51,9 +56,11 @@ data class DiscoveryUiState(
 
 @HiltViewModel
 class DiscoveryViewModel @Inject constructor(
+  @ApplicationContext private val context: Context,
   private val networkMonitor: NetworkMonitor,
   private val discoveryRepository: DiscoveryRepository,
   private val discoverDevicesUseCase: DiscoverDevicesUseCase,
+  private val connectToDeviceUseCase: ConnectToDeviceUseCase,
   private val manageSavedDevicesUseCase: ManageSavedDevicesUseCase,
   private val driverRegistry: TvDriverRegistry,
   private val permissionHelper: LocalNetworkPermissionHelper,
@@ -168,6 +175,45 @@ class DiscoveryViewModel @Inject constructor(
     portOverride: Int?,
   ): ManualVerificationOutcome {
     val cleanHost = host.trim()
+    val isAdbWifi = mode == ManualTargetMode.ADB_WIFI || portOverride == 5555
+    if (isAdbWifi) {
+      val port = portOverride ?: AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, cleanHost, port)
+      if (outcome.isSuccess) {
+        return ManualVerificationOutcome(
+          isCompatible = true,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+        )
+      } else {
+        return ManualVerificationOutcome(
+          isCompatible = false,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+          suggestedFix =
+            when {
+              outcome.isPortClosed -> "Turn on USB / Network Debugging in Developer Options on the box."
+              outcome.isAuthTimeout -> "Watch the TV screen for the 'Allow USB debugging?' dialog and select Always allow."
+              else -> "Verify both devices are on the same Wi-Fi network and confirm the box IP."
+            },
+          errorMessage = outcome.friendlyMessage,
+          rawExceptionInfo = outcome.rawException,
+        )
+      }
+    }
+
     val knownDiscovered =
       discoveryRepository.discoveredDevices.value.firstOrNull { it.hostAddress == cleanHost }
     val bundle =
@@ -233,6 +279,10 @@ class DiscoveryViewModel @Inject constructor(
   }
 
   suspend fun verifyManualEndpoint(host: String, port: Int, type: DeviceType): String? {
+    if (port == 5555) {
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, host, port)
+      return if (outcome.isSuccess) null else outcome.friendlyMessage
+    }
     if (type == DeviceType.SAMSUNG_SMART_TV) {
       return when (val outcome = samsungProbe.probeHost(host, port)) {
         is SamsungProbeOutcome.Compatible -> null
@@ -279,6 +329,7 @@ class DiscoveryViewModel @Inject constructor(
       } else {
         discovered.protocolHint
       }
+    val isAdb = resolvedProtocol == ProtocolType.ADB_NETWORK
     val device =
       TvDevice(
         id = discovered.id,
@@ -289,11 +340,20 @@ class DiscoveryViewModel @Inject constructor(
         port = discovered.port.takeIf { it > 0 } ?: resolvedProtocol.defaultPort,
         protocol = resolvedProtocol,
         lastConnectedEpochMs = null,
-        isPaired = false,
+        isPaired = isAdb,
         capabilities = driverRegistry.driverForProtocol(resolvedProtocol).supportedCapabilities,
       )
     viewModelScope.launch { manageSavedDevicesUseCase.saveDevice(device) }
     return device
+  }
+
+  fun connectDirectDevice(device: TvDevice, onConnected: () -> Unit) {
+    viewModelScope.launch {
+      val result = connectToDeviceUseCase(device)
+      if (result is ConnectionState.Connected) {
+        onConnected()
+      }
+    }
   }
 
   fun createManualDeviceAndSave(
@@ -302,8 +362,13 @@ class DiscoveryViewModel @Inject constructor(
     port: Int,
     brand: DeviceBrand,
     type: DeviceType,
+    protocolOverride: ProtocolType? = null,
+    onAdbConnected: (() -> Unit)? = null,
   ): TvDevice {
-    val protocol = driverRegistry.defaultProtocolFor(type)
+    val protocol =
+      protocolOverride
+        ?: if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+    val isAdb = protocol == ProtocolType.ADB_NETWORK || port == 5555
     val device =
       TvDevice(
         id = "dev_${UUID.randomUUID()}",
@@ -314,10 +379,18 @@ class DiscoveryViewModel @Inject constructor(
         port = port,
         protocol = protocol,
         lastConnectedEpochMs = null,
-        isPaired = false,
+        isPaired = isAdb,
         capabilities = driverRegistry.driverForProtocol(protocol).supportedCapabilities,
       )
-    viewModelScope.launch { manageSavedDevicesUseCase.saveDevice(device) }
+    viewModelScope.launch {
+      manageSavedDevicesUseCase.saveDevice(device)
+      if (isAdb) {
+        val result = connectToDeviceUseCase(device)
+        if (result is ConnectionState.Connected) {
+          onAdbConnected?.invoke()
+        }
+      }
+    }
     return device
   }
 

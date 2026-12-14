@@ -24,7 +24,6 @@ import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
 import com.example.nexremote.core.diagnostics.DiagnosticRequest
 import com.example.nexremote.core.diagnostics.LatestDiagnosticStore
 import com.example.nexremote.drivers.AdbNetworkRemoteDriver
-import com.example.nexremote.drivers.AdbVerifyResult
 import com.example.nexremote.drivers.androidtv.AndroidTvProbeOutcome
 import com.example.nexremote.drivers.androidtv.AndroidTvProtocolProbe
 import com.example.nexremote.drivers.samsung.SamsungProbeOutcome
@@ -32,6 +31,7 @@ import com.example.nexremote.drivers.samsung.SamsungTizenDeviceProbe
 import com.example.nexremote.presentation.components.ManualTargetMode
 import com.example.nexremote.presentation.components.ManualVerificationOutcome
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -56,6 +56,7 @@ data class HomeUiState(
 
 @HiltViewModel
 class HomeViewModel @Inject constructor(
+  @ApplicationContext private val context: android.content.Context,
   networkMonitor: NetworkMonitor,
   private val discoveryRepository: DiscoveryRepository,
   private val sessionRepository: RemoteSessionRepository,
@@ -134,44 +135,6 @@ class HomeViewModel @Inject constructor(
     }
   }
 
-  /** Real ADB check: TCP 5555 + ADB handshake + test command (no fake "verified"). */
-  private suspend fun verifyAdbManual(host: String, name: String?): ManualVerificationOutcome {
-    val displayName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($host)"
-    val adbDriver =
-      driverRegistry.driverForProtocol(ProtocolType.ADB_NETWORK) as? AdbNetworkRemoteDriver
-    val result: AdbVerifyResult =
-      adbDriver?.verify(host, 5555)
-        ?: AdbVerifyResult.Failed("ADB driver is not available.", "AdbNetworkRemoteDriver missing")
-    return when (result) {
-      is AdbVerifyResult.Success ->
-        ManualVerificationOutcome(
-          isCompatible = true,
-          resolvedHost = host,
-          resolvedName = displayName,
-          resolvedPort = 5555,
-          resolvedBrand = DeviceBrand.ANDROID_BOX,
-          resolvedType = DeviceType.ANDROID_TV_BOX,
-          resolvedProtocol = ProtocolType.ADB_NETWORK,
-          detectedProtocolSummary = "ADB-over-network (5555)",
-          plainExplanation = "ADB connection works. The box answered on port 5555.",
-        )
-      is AdbVerifyResult.Failed ->
-        ManualVerificationOutcome(
-          isCompatible = false,
-          resolvedHost = host,
-          resolvedName = displayName,
-          resolvedPort = 5555,
-          resolvedBrand = DeviceBrand.ANDROID_BOX,
-          resolvedType = DeviceType.ANDROID_TV_BOX,
-          resolvedProtocol = ProtocolType.ADB_NETWORK,
-          detectedProtocolSummary = "ADB-over-network (5555)",
-          plainExplanation = result.userMessage,
-          suggestedFix = result.technical,
-          errorMessage = result.userMessage,
-        )
-    }
-  }
-
   suspend fun verifySmartManual(
     host: String,
     name: String?,
@@ -181,7 +144,41 @@ class HomeViewModel @Inject constructor(
     val cleanHost = host.trim()
     val isAdbWifi = mode == ManualTargetMode.ADB_WIFI || portOverride == 5555
     if (isAdbWifi) {
-      return verifyAdbManual(cleanHost, name)
+      val port = portOverride ?: AdbNetworkRemoteDriver.DEFAULT_ADB_PORT
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, cleanHost, port)
+      if (outcome.isSuccess) {
+        return ManualVerificationOutcome(
+          isCompatible = true,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+        )
+      } else {
+        return ManualVerificationOutcome(
+          isCompatible = false,
+          resolvedHost = cleanHost,
+          resolvedName = name?.takeIf { it.isNotBlank() } ?: "Android TV Box (ADB) ($cleanHost)",
+          resolvedPort = port,
+          resolvedBrand = DeviceBrand.ANDROID_BOX,
+          resolvedType = DeviceType.ANDROID_TV_BOX,
+          resolvedProtocol = ProtocolType.ADB_NETWORK,
+          detectedProtocolSummary = "ADB-over-network ($port)",
+          plainExplanation = outcome.friendlyMessage,
+          suggestedFix =
+            when {
+              outcome.isPortClosed -> "Turn on USB / Network Debugging in Developer Options on the box."
+              outcome.isAuthTimeout -> "Watch the TV screen for the 'Allow USB debugging?' dialog and select Always allow."
+              else -> "Verify both devices are on the same Wi-Fi network and confirm the box IP."
+            },
+          errorMessage = outcome.friendlyMessage,
+          rawExceptionInfo = outcome.rawException,
+        )
+      }
     }
 
     val bundle =
@@ -229,7 +226,10 @@ class HomeViewModel @Inject constructor(
   }
 
   suspend fun verifyManualEndpoint(host: String, port: Int, type: DeviceType): String? {
-    if (port == 5555) return null
+    if (port == 5555) {
+      val outcome = AdbNetworkRemoteDriver.verifyAdb(context, host, port)
+      return if (outcome.isSuccess) null else outcome.friendlyMessage
+    }
     if (type == DeviceType.SAMSUNG_SMART_TV) {
       return when (val outcome = samsungProbe.probeHost(host, port)) {
         is SamsungProbeOutcome.Compatible -> null
@@ -271,9 +271,14 @@ class HomeViewModel @Inject constructor(
     port: Int,
     brand: DeviceBrand,
     type: DeviceType,
+    protocolOverride: ProtocolType? = null,
+    onConnected: (() -> Unit)? = null,
   ) {
     viewModelScope.launch {
-      val protocol = if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+      val protocol =
+        protocolOverride
+          ?: if (port == 5555) ProtocolType.ADB_NETWORK else driverRegistry.defaultProtocolFor(type)
+      val isAdb = protocol == ProtocolType.ADB_NETWORK || port == 5555
       val device =
         TvDevice(
           id = "dev_${UUID.randomUUID()}",
@@ -284,13 +289,36 @@ class HomeViewModel @Inject constructor(
           port = port,
           protocol = protocol,
           lastConnectedEpochMs = null,
-          isPaired = protocol == ProtocolType.ADB_NETWORK,
+          isPaired = isAdb,
           capabilities = driverRegistry.driverForProtocol(protocol).supportedCapabilities,
         )
       manageSavedDevicesUseCase.saveDevice(device)
-      localFeedback.value = "Verified & saved $name ($host:$port)" to false
-      if (protocol == ProtocolType.ADB_NETWORK) {
-        connectToDeviceUseCase(device)
+      if (isAdb) {
+        when (val result = connectToDeviceUseCase(device)) {
+          is ConnectionState.Connected -> {
+            localFeedback.value = "Connected to $name ($host:$port)" to false
+            onConnected?.invoke()
+          }
+          is ConnectionState.Error -> {
+            localFeedback.value = result.message to true
+          }
+          else -> {
+            localFeedback.value = "Saved $name ($host:$port)" to false
+          }
+        }
+      } else {
+        localFeedback.value = "Verified & saved $name ($host:$port)" to false
+      }
+    }
+  }
+
+  fun connectDirectDevice(device: TvDevice, onConnected: () -> Unit) {
+    viewModelScope.launch {
+      localFeedback.value = null
+      when (val result = connectToDeviceUseCase(device)) {
+        is ConnectionState.Connected -> onConnected()
+        is ConnectionState.Error -> localFeedback.value = result.message to true
+        else -> Unit
       }
     }
   }
@@ -302,6 +330,7 @@ class HomeViewModel @Inject constructor(
       } else {
         discovered.protocolHint
       }
+    val isAdb = resolvedProtocol == ProtocolType.ADB_NETWORK
     val device =
       TvDevice(
         id = discovered.id,
@@ -312,7 +341,7 @@ class HomeViewModel @Inject constructor(
         port = discovered.port,
         protocol = resolvedProtocol,
         lastConnectedEpochMs = null,
-        isPaired = false,
+        isPaired = isAdb,
         capabilities =
           driverRegistry.driverForProtocol(resolvedProtocol).supportedCapabilities,
       )

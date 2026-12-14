@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexremote.domain.model.PairingState
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.presentation.components.HairlineSurfaceCard
 import com.example.nexremote.presentation.components.NexRemoteTopBar
 import com.example.nexremote.presentation.theme.AmberSignal
@@ -63,6 +65,12 @@ fun PairingScreen(
   val pairingState by viewModel.pairingState.collectAsStateWithLifecycle()
   val device = viewModel.targetDevice
   var pinInput by remember { mutableStateOf("") }
+
+  LaunchedEffect(pairingState, device.protocol) {
+    if (device.protocol == ProtocolType.ADB_NETWORK && pairingState is PairingState.Connected) {
+      onPairingFinished()
+    }
+  }
 
   Column(
     modifier = modifier.fillMaxSize(),
@@ -226,7 +234,15 @@ fun PairingScreen(
               horizontalArrangement = Arrangement.spacedBy(NexSpacing.md),
             ) {
               CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-              Text("Performing TLS handshake with TV...", style = MaterialTheme.typography.titleMedium)
+              Text(
+                text =
+                  if (device.protocol == ProtocolType.ADB_NETWORK) {
+                    "Connecting via ADB (Wi-Fi)..."
+                  } else {
+                    "Performing TLS handshake with TV..."
+                  },
+                style = MaterialTheme.typography.titleMedium,
+              )
             }
           }
 

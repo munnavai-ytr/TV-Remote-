@@ -46,6 +46,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexremote.domain.model.ConnectionState
 import com.example.nexremote.domain.model.DeviceType
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.presentation.components.DeviceCard
 import com.example.nexremote.presentation.components.EmptyStatePanel
@@ -63,6 +64,10 @@ fun DevicesScreen(
   onPairDevice: (TvDevice) -> Unit,
   onInspectDevice: (TvDevice) -> Unit = {},
   onOpenDiagnostics: (host: String?, name: String?, deviceId: String?) -> Unit = { _, _, _ -> },
+  onNavigateToRemote: () -> Unit = {},
+  onOpenDiagnosticsWithProtocol: (host: String?, name: String?, deviceId: String?, protocol: ProtocolType?) -> Unit = { h, n, id, _ ->
+    onOpenDiagnostics(h, n, id)
+  },
   modifier: Modifier = Modifier,
   viewModel: DevicesViewModel = hiltViewModel(),
 ) {
@@ -123,7 +128,13 @@ fun DevicesScreen(
             onPrimaryAction = {
               if (isConnected) viewModel.disconnect() else viewModel.reconnect(device)
             },
-            onPairClick = { onPairDevice(device) },
+            onPairClick = {
+              if (device.protocol == ProtocolType.ADB_NETWORK) {
+                viewModel.connectDirectDevice(device, onNavigateToRemote)
+              } else {
+                onPairDevice(device)
+              }
+            },
             onDetailsClick = { onInspectDevice(device) },
             onRenameClick = { renameTarget = device },
             onForgetClick = { forgetTarget = device },
@@ -305,9 +316,32 @@ fun DevicesScreen(
         showManualDialog = false
         onOpenDiagnostics(host, name, null)
       },
+      onOpenDiagnosticsWithMode = { host, name, protocol, _ ->
+        showManualDialog = false
+        onOpenDiagnosticsWithProtocol(host, name, null, protocol)
+      },
       onConfirm = { name, host, port, brand, type ->
         showManualDialog = false
-        viewModel.addManualDevice(name, host, port, brand, type)
+        viewModel.addManualDevice(
+          name = name,
+          host = host,
+          port = port,
+          brand = brand,
+          type = type,
+          onConnected = onNavigateToRemote,
+        )
+      },
+      onConfirmOutcome = { ok ->
+        showManualDialog = false
+        viewModel.addManualDevice(
+          name = ok.resolvedName,
+          host = ok.resolvedHost,
+          port = ok.resolvedPort,
+          brand = ok.resolvedBrand,
+          type = ok.resolvedType,
+          protocolOverride = ok.resolvedProtocol,
+          onConnected = onNavigateToRemote,
+        )
       },
     )
   }

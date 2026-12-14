@@ -24,6 +24,7 @@ sealed interface NexRemoteRoute {
     val hostAddress: String? = null,
     val deviceName: String? = null,
     val deviceId: String? = null,
+    val protocol: String? = null,
   ) : NexRemoteRoute
 
   @Serializable
